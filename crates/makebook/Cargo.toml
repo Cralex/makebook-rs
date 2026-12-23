@@ -1,0 +1,11 @@
+[package]
+name = "makebook"
+description = "Build Game Boy and Game Boy Advance ebook ROMs compatible with Makebook 4.92"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror = "2"

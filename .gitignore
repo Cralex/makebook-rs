@@ -1,0 +1,10 @@
+/target
+# Original Makebook distribution: copyrighted by Pat Crowe, never commit.
+/reference/
+*.zip
+# Generated ROMs
+*.gb
+*.gbc
+*.gba
+*.sav
+.DS_Store
