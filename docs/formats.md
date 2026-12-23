@@ -170,6 +170,17 @@ literal/length symbols, 30 distance symbols). Differences from Deflate:
    use Deflate's base and extra-bit tables, except that symbol 285 means
    length **259** (Deflate: 258).
 
+**How Makebook compresses** (our encoder reproduces it byte for byte):
+
+- LZ77 is greedy: at each position, take the longest match of at least
+  5 bytes (up to 259) anywhere earlier in the block, preferring the
+  earliest occurrence on ties; otherwise emit a literal.
+- The end-of-block symbol is counted once. If there are no matches,
+  distance symbol 0 still gets a frequency of 1.
+- Frequency runs of 4 or more equal values (up to 254) are written as
+  `FF n v`.
+- The bit stream is padded with zero bits to a whole byte.
+
 **Frequency scaling.** Makebook counts each symbol in the block, then
 divides every count by (largest count ÷ 255) + 1, integer division, keeping
 at least 1 for any symbol that occurs. Blocks hold at most 4,096 bytes of

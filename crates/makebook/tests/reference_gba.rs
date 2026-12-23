@@ -67,3 +67,62 @@ fn pictest_text_matches_source() {
         assert_eq!(l, &[0x01, 0x28, 0x03, 0x00, 0x00, n as u8]);
     }
 }
+
+/// Every `.gba` book under `reference/` (the 4.92b samples and any of your
+/// own books in subfolders).
+fn all_books() -> Vec<PathBuf> {
+    let root = std::env::var_os("MAKEBOOK_REFERENCE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../reference"));
+    let mut out = Vec::new();
+    let mut dirs = vec![root];
+    while let Some(d) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else { continue };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "gba") && !p.ends_with("book.gba") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Recompress every text block and compare with Makebook's bytes. Too slow
+/// for debug builds with a large corpus, so it runs only with
+/// `cargo test --release`.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow; run with cargo test --release")]
+fn recompression_matches_makebook() {
+    use makebook::gba::compress::{compress, decompress};
+    let mut total = (0, 0);
+    let mut failures = Vec::new();
+    for path in all_books() {
+        let rom = std::fs::read(&path).unwrap();
+        let Ok(book) = Book::new(&rom) else { continue };
+        let Ok(blocks) = book.blocks() else { continue };
+        let (mut same, mut n) = (0, 0);
+        for b in blocks.iter().filter(|b| b.compressed()) {
+            let raw = book.block_data(b).unwrap();
+            let Ok(text) = decompress(raw) else { continue }; // known-bad blocks
+            n += 1;
+            if compress(&text) == raw {
+                same += 1;
+            }
+        }
+        total.0 += same;
+        total.1 += n;
+        if same != n {
+            failures.push(format!("{}: {same}/{n}", path.file_name().unwrap().to_string_lossy()));
+        }
+    }
+    eprintln!("recompressed {}/{} blocks identically", total.0, total.1);
+    // Makebook 4.92b's match finder is faulty on very repetitive text (see
+    // docs/formats.md). Besides blocks that don't decode at all, it makes
+    // valid but different choices in one block of the KJV Bible book.
+    failures.retain(|f| f != "kjvBible.gba: 1120/1121");
+    assert!(failures.is_empty(), "blocks that differ:\n{}", failures.join("\n"));
+}

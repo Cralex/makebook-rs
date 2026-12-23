@@ -172,6 +172,181 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, Error> {
     }
 }
 
+/// Shortest match Makebook emits; shorter repeats stay literals.
+const MIN_MATCH: usize = 5;
+/// Longest match (length symbol 285).
+const MAX_MATCH: usize = 259;
+/// Runs of at least this many equal frequencies are written as `FF n v`.
+const MIN_RUN: usize = 4;
+/// Longest run written as one `FF n v` (n = 0xFF would mean a literal 255).
+const MAX_RUN: usize = 254;
+
+enum Token {
+    Literal(u8),
+    Match { len: usize, dist: usize },
+}
+
+/// Greedy LZ77 the way Makebook does it: at each position take the longest
+/// match of at least `MIN_MATCH` bytes anywhere earlier in the block,
+/// preferring the earliest on ties. Quadratic, but blocks are ≤ 4 KiB.
+fn lz77(data: &[u8]) -> Vec<Token> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let limit = MAX_MATCH.min(data.len() - i);
+        let (mut best_len, mut best_start) = (0, 0);
+        if limit >= MIN_MATCH {
+            for start in 0..i {
+                let len = (0..limit).take_while(|&k| data[start + k] == data[i + k]).count();
+                if len > best_len {
+                    (best_len, best_start) = (len, start);
+                    if len == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        if best_len >= MIN_MATCH {
+            out.push(Token::Match { len: best_len, dist: i - best_start });
+            i += best_len;
+        } else {
+            out.push(Token::Literal(data[i]));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Symbol and extra bits (count, value) for a value in a base/extra table.
+fn code_for(table: &[(u16, u8)], value: usize) -> (usize, u8, u32) {
+    let idx = table.iter().rposition(|&(base, _)| usize::from(base) <= value).expect("value below table");
+    let (base, extra) = table[idx];
+    (idx, extra, (value - usize::from(base)) as u32)
+}
+
+/// Scale counts to fit in a byte: divide by (max / 255 + 1), keeping at
+/// least 1 for any symbol that occurs.
+fn scale(counts: &[u32]) -> Vec<u32> {
+    let div = counts.iter().max().copied().unwrap_or(0) / 255 + 1;
+    counts.iter().map(|&c| if c == 0 { 0 } else { (c / div).max(1) }).collect()
+}
+
+fn write_frequencies(out: &mut Vec<u8>, freqs: &[u32]) {
+    let mut i = 0;
+    while i < freqs.len() {
+        let v = freqs[i];
+        let run = freqs[i..].iter().take(MAX_RUN).take_while(|&&f| f == v).count();
+        if run >= MIN_RUN {
+            out.extend([0xFF, run as u8, v as u8]);
+            i += run;
+        } else {
+            if v == 0xFF {
+                out.extend([0xFF, 0xFF]);
+            } else {
+                out.push(v as u8);
+            }
+            i += 1;
+        }
+    }
+}
+
+/// The code (bits, length) of every symbol of a tree, MSB first.
+fn codes(tree: &Tree) -> Vec<(u32, u32)> {
+    let mut out = vec![(0, 0); tree.leaves];
+    if tree.children.is_empty() {
+        return out;
+    }
+    let mut stack = vec![(tree.root, 0u32, 0u32)];
+    while let Some((node, bits, len)) = stack.pop() {
+        if node < tree.leaves {
+            out[node] = (bits, len);
+        } else {
+            let (zero, one) = tree.children[node - tree.leaves];
+            stack.push((zero, bits << 1, len + 1));
+            stack.push((one, bits << 1 | 1, len + 1));
+        }
+    }
+    out
+}
+
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    count: u32,
+}
+
+impl BitWriter {
+    fn put(&mut self, value: u32, n: u32) {
+        for b in (0..n).rev() {
+            self.acc = self.acc << 1 | (value >> b & 1);
+            self.count += 1;
+            if self.count == 8 {
+                self.out.push(self.acc as u8);
+                (self.acc, self.count) = (0, 0);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.count > 0 {
+            self.out.push((self.acc << (8 - self.count)) as u8);
+        }
+        self.out
+    }
+}
+
+/// Compress one block of book text as Makebook 4.92 does.
+pub fn compress(data: &[u8]) -> Vec<u8> {
+    let tokens = lz77(data);
+    let mut lit_count = vec![0u32; LIT_SYMBOLS];
+    let mut dist_count = vec![0u32; DIST_SYMBOLS];
+    for t in &tokens {
+        match *t {
+            Token::Literal(b) => lit_count[usize::from(b)] += 1,
+            Token::Match { len, dist } => {
+                lit_count[END_OF_BLOCK + 1 + code_for(&LENGTHS, len).0] += 1;
+                dist_count[code_for(&DISTANCES, dist).0] += 1;
+            }
+        }
+    }
+    lit_count[END_OF_BLOCK] += 1;
+    // With no matches Makebook still gives distance symbol 0 a frequency of
+    // 1, so the distance tree is never empty.
+    if dist_count.iter().all(|&c| c == 0) {
+        dist_count[0] = 1;
+    }
+    let (lit_freq, dist_freq) = (scale(&lit_count), scale(&dist_count));
+
+    let mut header = Vec::new();
+    write_frequencies(&mut header, &lit_freq);
+    write_frequencies(&mut header, &dist_freq);
+    let lit_codes = codes(&build_tree(&lit_freq));
+    let dist_codes = codes(&build_tree(&dist_freq));
+
+    let mut w = BitWriter { out: header, acc: 0, count: 0 };
+    for t in &tokens {
+        match *t {
+            Token::Literal(b) => {
+                let (bits, n) = lit_codes[usize::from(b)];
+                w.put(bits, n);
+            }
+            Token::Match { len, dist } => {
+                let (sym, extra, value) = code_for(&LENGTHS, len);
+                let (bits, n) = lit_codes[END_OF_BLOCK + 1 + sym];
+                w.put(bits, n);
+                w.put(value, extra.into());
+                let (sym, extra, value) = code_for(&DISTANCES, dist);
+                let (bits, n) = dist_codes[sym];
+                w.put(bits, n);
+                w.put(value, extra.into());
+            }
+        }
+    }
+    let (bits, n) = lit_codes[END_OF_BLOCK];
+    w.put(bits, n);
+    w.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

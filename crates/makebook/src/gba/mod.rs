@@ -110,16 +110,19 @@ impl<'a> Book<'a> {
         Ok(out)
     }
 
+    /// The stored bytes of a text block.
+    pub fn block_data(&self, block: &TextBlock) -> Result<&'a [u8], Error> {
+        let start = self.pointer(field::TEXT_BASE)? + block.offset as usize;
+        self.rom
+            .get(start..start + usize::from(block.size))
+            .ok_or_else(|| Error::Format("text block runs past the end of the ROM".into()))
+    }
+
     /// Every line of the book in its stored (engine) encoding.
     pub fn lines(&self) -> Result<Vec<Vec<u8>>, Error> {
-        let base = self.pointer(field::TEXT_BASE)?;
         let mut lines = Vec::new();
         for b in self.blocks()? {
-            let start = base + b.offset as usize;
-            let raw = self
-                .rom
-                .get(start..start + usize::from(b.size))
-                .ok_or_else(|| Error::Format("text block runs past the end of the ROM".into()))?;
+            let raw = self.block_data(&b)?;
             let data = if b.compressed() { compress::decompress(raw)? } else { raw.to_vec() };
             let mut p = 0;
             for _ in 0..b.line_count {
