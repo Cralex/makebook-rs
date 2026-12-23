@@ -16,6 +16,15 @@ enum Command {
     /// Work with Makebook fonts (.gbf)
     #[command(subcommand)]
     Font(FontCommand),
+    /// Inspect book ROMs made by Makebook
+    #[command(subcommand)]
+    Book(BookCommand),
+}
+
+#[derive(Subcommand)]
+enum BookCommand {
+    /// Print the lines of a GBA book, with engine codes shown as {xx}
+    Text { file: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -62,6 +71,17 @@ fn main() -> Result<()> {
         Command::Font(FontCommand::Convert { input, output }) => {
             let f = load(&input)?;
             std::fs::write(&output, f.to_bytes()?).with_context(|| format!("writing {}", output.display()))?;
+        }
+        Command::Book(BookCommand::Text { file }) => {
+            let rom = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+            let lines = makebook::gba::Book::new(&rom)?.lines()?;
+            for (n, line) in lines.iter().enumerate() {
+                let text: String = line
+                    .iter()
+                    .map(|&b| if (0x20..0x7F).contains(&b) { char::from(b).to_string() } else { format!("{{{b:02x}}}") })
+                    .collect();
+                println!("{n:5} {text}");
+            }
         }
     }
     Ok(())

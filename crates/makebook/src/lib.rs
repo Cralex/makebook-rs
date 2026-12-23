@@ -5,6 +5,7 @@
 //! in `docs/formats.md`.
 
 pub mod font;
+pub mod gba;
 
 pub use font::{Font, Glyph};
 

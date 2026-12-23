@@ -110,8 +110,65 @@ does not reproduce or document the registered values: it writes values that
 the engine treats as unregistered, as the unregistered Makebook does. Tests
 that compare against the sample books ignore these fields.
 
-The layout of the book data itself (text encoding and compression, line
-table, glyphs, pictures, MIDI) is not decoded yet.
+### Text
+
+Lines are grouped into **blocks**. Field +0x44 points to 13-byte block
+records, in line order:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | first line number |
+| 4 | 2 | number of lines |
+| 6 | 4 | offset of the block's data from the text base (field +0x34) |
+| 10 | 2 | stored size of the data |
+| 12 | 1 | flags; bit 0 = compressed |
+
+Field +0x3C points to a lookup table of one u32 per +0x40 (16) lines, giving
+the first block to search for a line. The engine then walks forward from
+that block.
+
+A block's data (after decompression) is its lines one after another, each a
+length byte followed by that many bytes. In a line:
+
+- bytes 0x20–0x7E are the characters themselves;
+- `80 nn` is glyph *nn* of the book's own glyph table (characters outside
+  ASCII, such as the cp1252 apostrophe in `picTest`);
+- `01 xx ...` is a command: `01 0D` starts a paragraph or blank line,
+  `01 28 03 pp pp ss` is strip *ss* of picture *pppp* (a picture is drawn as
+  one strip per line). Other commands not decoded yet.
+
+A line that wraps at a space does not store the space. With the default
+settings, a single newline in the source text is a space, and a blank line
+ends a paragraph.
+
+### Text compression
+
+Compressed blocks (Makebook 4.7 and later) use a Deflate-like scheme:
+LZ77 matches coded with two Huffman trees over Deflate's alphabets (286
+literal/length symbols, 30 distance symbols). Differences from Deflate:
+
+1. **Header.** The block starts with 286 literal/length *frequencies* and
+   then 30 distance frequencies, one byte each, run-length coded: a byte
+   other than `FF` is one frequency; `FF FF` is 255; `FF n v` is *n* copies
+   of *v*. The bit stream starts at the next byte.
+2. **Trees** are built from the frequencies. Nodes are numbered: symbols
+   first, then each new internal node in order. Each step scans all nodes
+   with nonzero weight in index order, keeping a "lightest" and a "second":
+   a node lighter than the lightest replaces it (the old lightest is *not*
+   moved to second); otherwise a node lighter than the second replaces it.
+   Ties keep the earlier node. If there is no second, the last node created
+   is the root. Otherwise a new node gets the sum of the two weights, with
+   the lightest as its 0 child and the second as its 1 child, and both are
+   set to weight 0. A tree with no merges has the last symbol as its root
+   and is never read (`fontchars` has no matches, so no distance codes).
+3. **Bits** are read most significant first. Extra bits are read as one
+   MSB-first number.
+4. Symbol 256 ends the block. Length symbols 257–285 and distance symbols
+   use Deflate's base and extra-bit tables, except that symbol 285 means
+   length **259** (Deflate: 258).
+
+The rest of the book data (glyph table, pictures, MIDI, links, index) is not
+decoded yet.
 
 ## GB book ROMs
 
