@@ -32,6 +32,10 @@ Planned:
    and PDF.
 3. New, freely licensed GB and GBA reader engines, so no original files are
    needed.
+4. An option to convert songs without Makebook's MIDI bugs (tempo changes
+   misread, System Exclusive skipped from the wrong place, 32-bit overflow on
+   long gaps, missing zero groups in long delta times; see
+   `docs/formats.md`), keeping the compatible conversion as the default.
 
 ## Usage
 
