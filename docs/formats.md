@@ -140,9 +140,26 @@ length byte followed by that many bytes. In a line:
 - `04 01 nn nn nn nn` starts a link to target *nnnnnnnn* (big-endian) and
   `04 00` ends it (markup `~g{name}` … `~/g`).
 
-A line that wraps at a space does not store the space. With the default
-settings, a single newline in the source text is a space, and a blank line
-ends a paragraph.
+`01 xx` moves the pen to x = *xx* pixels. Makebook uses it for the
+paragraph indent (`01 0D`, 13 px) and to centre pictures (`01 48` for a
+96 px picture: (240 − 96) ÷ 2 = 72).
+
+### Layout (how Makebook 4.92 wraps text)
+
+Verified against about 39,600 lines of three books (default settings, 12 px
+font):
+
+- **Paragraphs.** In the source, a single newline is a space and two
+  newlines end a paragraph. Each newline beyond two adds a blank line,
+  stored as just the indent (`01 0D`). A paragraph's last line ends with a
+  space.
+- **Indent.** A paragraph's first line starts with `01 0D` (x = 13), except
+  when the paragraph starts with `~v`, `~i` or `~c`.
+- **Wrapping.** Greedy, word by word (a word ends at a space). A word stays
+  on the line if the line would end at x ≤ 238 after it, measuring each
+  glyph's full advance width; on a paragraph's indented first line the
+  limit is 239. A space that doesn't fit is dropped, so a wrapped line
+  ends either with a space or with the word that filled it.
 
 ### Text compression
 
