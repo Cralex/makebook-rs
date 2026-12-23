@@ -1,0 +1,452 @@
+//! Makebook 4.92 Game Boy (Color) books.
+//!
+//! The 4.92b reader engine (`book.gb`, 8 banks of 16 KB) is copied whole;
+//! the text follows in banks of sectors, then the glyphs. See
+//! `docs/formats.md` ("GB book ROMs").
+
+use crate::gba::build::{lay_out, Marker, Screen};
+use crate::{Error, Font};
+
+/// Size of a ROM bank.
+pub const BANK: usize = 0x4000;
+/// Size of a sector record in a bank's table.
+const RECORD_LEN: usize = 14;
+/// Size of the 4.92b template.
+const TEMPLATE_LEN: usize = 0x20000;
+/// Most banks Makebook writes (MBC5's 8 MB).
+const MAX_BANKS: usize = 0x200;
+/// Sector limits: bytes, lines; and where a bank stops taking lines.
+const SECTOR_BYTES: usize = 0xF80;
+const SECTOR_LINES: u16 = 99;
+const BANK_FILL: usize = 0x3F00;
+/// A bank takes another sector while more than this is free.
+const BANK_ROOM: usize = 200;
+/// Glyph bytes per font bank (496 records); 16 zero bytes follow.
+const FONT_BANK_BYTES: usize = 0x3FF0;
+
+/// The GB's line limits: Makebook 2.3b's GB values for the word cutter
+/// (159, 150) and the wrap limit two below the screen width, as on the GBA.
+pub(crate) const GB_SCREEN: Screen = Screen { width: 160, wrap: 158, cut: 159, hyphen_from: 150 };
+
+/// One sector record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sector {
+    pub number: u16,
+    /// Offset in its bank.
+    pub offset: u16,
+    pub length: u16,
+    /// Lines, including the two title rows in sector 1.
+    pub lines: u16,
+    /// Chapter number in the volume, with 0x8000 for a new chapter and
+    /// 0x4000 for a new volume.
+    pub chapter: u16,
+    /// Number of the sector's first text line (title rows don't count).
+    pub first_line: u32,
+}
+
+/// A GB book ROM made by Makebook 4.92.
+pub struct Book<'a> {
+    rom: &'a [u8],
+}
+
+fn bad(what: impl Into<String>) -> Error {
+    Error::Format(what.into())
+}
+
+impl<'a> Book<'a> {
+    pub fn new(rom: &'a [u8]) -> Result<Self, Error> {
+        if rom.len() < TEMPLATE_LEN + BANK || rom.len() % BANK != 0 {
+            return Err(bad("not a GB book: wrong size"));
+        }
+        let b = Book { rom };
+        if b.first_text_bank() == 0 || b.first_text_bank() * BANK >= rom.len() {
+            return Err(bad("not a Makebook 4.92 GB book"));
+        }
+        Ok(b)
+    }
+
+    fn u16_at(&self, at: usize) -> u16 {
+        u16::from_le_bytes([self.rom[at], self.rom[at + 1]])
+    }
+
+    pub fn first_text_bank(&self) -> usize {
+        usize::from(self.u16_at(0x153))
+    }
+
+    pub fn font_bank(&self) -> usize {
+        usize::from(self.u16_at(0x155))
+    }
+
+    pub fn line_count(&self) -> u32 {
+        u32::from_le_bytes(self.rom[0x15C..0x160].try_into().unwrap())
+    }
+
+    /// The text banks with their sector records.
+    pub fn banks(&self) -> Result<Vec<(usize, Vec<Sector>)>, Error> {
+        let mut out = Vec::new();
+        let mut bank = self.first_text_bank();
+        loop {
+            if bank * BANK >= self.rom.len() {
+                return Err(bad("sector tables run past the end of the ROM"));
+            }
+            let base = bank * BANK;
+            let mut recs = Vec::new();
+            let mut at = base;
+            let end = loop {
+                let n = self.u16_at(at);
+                if n == 0 || n == 0xFFFF {
+                    break n;
+                }
+                let r = &self.rom[at..at + RECORD_LEN];
+                let w = |i: usize| u16::from_le_bytes([r[i], r[i + 1]]);
+                recs.push(Sector {
+                    number: n,
+                    offset: w(2),
+                    length: w(4),
+                    lines: w(6),
+                    chapter: w(8),
+                    first_line: u32::from_le_bytes(r[10..14].try_into().unwrap()),
+                });
+                at += RECORD_LEN;
+                if at + RECORD_LEN > base + BANK {
+                    return Err(bad("sector table fills its bank"));
+                }
+            };
+            // Banks 0x20, 0x40 and 0x60 are skipped (left empty).
+            if !recs.is_empty() || end == 0xFFFF {
+                out.push((bank, recs));
+            }
+            if end == 0xFFFF {
+                return Ok(out);
+            }
+            bank += 1;
+        }
+    }
+
+    /// Every line, title rows first, as (sector, bytes).
+    pub fn lines(&self) -> Result<Vec<(u16, Vec<u8>)>, Error> {
+        let mut out = Vec::new();
+        for (bank, recs) in self.banks()? {
+            for s in recs {
+                let mut p = bank * BANK + usize::from(s.offset);
+                let end = p + usize::from(s.length);
+                let mut n = 0;
+                while p < end {
+                    let len = usize::from(self.rom[p]);
+                    let line = self.rom.get(p + 1..p + 1 + len).ok_or_else(|| bad("line past the end"))?;
+                    out.push((s.number, line.to_vec()));
+                    p += 1 + len;
+                    n += 1;
+                }
+                if p != end || n != s.lines {
+                    return Err(bad(format!("sector {} doesn't hold {} lines", s.number, s.lines)));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Settings for a GB book. Defaults match Makebook's.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Cartridge header title (up to 15 characters, stored in capitals).
+    pub cart_title: String,
+    /// The two title rows at the start of the book.
+    pub title1: String,
+    pub title2: String,
+    /// Paragraph indent in pixels.
+    pub indent: u8,
+    pub newlines_per_paragraph: usize,
+    pub base_dir: std::path::PathBuf,
+    /// Cartridge type and RAM size bytes (MBC5 + RAM + battery, 8 KB).
+    pub cart_type: u8,
+    pub ram_size: u8,
+    /// Header bytes 0x150 and 0x15B: options from Makebook's dialog whose
+    /// meaning isn't known yet (always 0 and 3 in the sample books).
+    #[doc(hidden)]
+    pub option_150: u8,
+    #[doc(hidden)]
+    pub option_15b: u8,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            cart_title: String::new(),
+            title1: String::new(),
+            title2: String::new(),
+            indent: 13,
+            newlines_per_paragraph: 2,
+            base_dir: ".".into(),
+            cart_type: 0x1B,
+            ram_size: 0x01,
+            option_150: 0,
+            option_15b: 3,
+        }
+    }
+}
+
+/// The result of building.
+pub struct Built {
+    pub rom: Vec<u8>,
+    /// Text lines (without the title rows).
+    pub lines: Vec<Vec<u8>>,
+    pub warnings: Vec<String>,
+    /// The characters numbered `80 00`, `80 01`, … in the book.
+    pub glyphs: Vec<char>,
+}
+
+enum Token<'l> {
+    Marker(Marker),
+    Line(&'l [u8]),
+    End,
+}
+
+/// Fills banks with sectors as Makebook's `FillBank` does.
+struct Filler<'l> {
+    tokens: std::iter::Peekable<std::vec::IntoIter<Token<'l>>>,
+    titles: [Vec<u8>; 2],
+    /// Makebook builds each bank's sectors in a buffer it never clears, and
+    /// copies the buffer out whole: the rest of a bank holds whatever an
+    /// earlier bank left there. Ours starts out zeroed.
+    temp: Vec<u8>,
+    sector: u16,
+    /// −1 until the first line.
+    chapter: i32,
+    new_chapter: bool,
+    new_volume: bool,
+    line: u32,
+}
+
+impl Filler<'_> {
+    /// Fill one bank; false when the text is done.
+    fn bank(&mut self, out: &mut [u8]) -> bool {
+        let mut table: Vec<u8> = Vec::new();
+        let mut at = 0usize;
+        let mut more = true;
+        loop {
+            let start = at;
+            let mut lines = 0u16;
+            let mut end = false;
+            let (mut chapter_mark, mut volume_mark) = (false, false);
+            if self.sector == 1 {
+                for t in &self.titles {
+                    self.temp[at] = t.len() as u8;
+                    self.temp[at + 1..at + 1 + t.len()].copy_from_slice(t);
+                    at += 1 + t.len();
+                    lines += 1;
+                }
+            }
+            let first_line = self.line;
+            loop {
+                match self.tokens.next().unwrap_or(Token::End) {
+                    Token::End => {
+                        if lines == 0 {
+                            self.temp[at] = 0;
+                            at += 1;
+                            lines = 1;
+                            self.line += 1;
+                        }
+                        more = false;
+                        end = true;
+                    }
+                    Token::Marker(Marker::Chapter) => {
+                        if self.chapter == -1 {
+                            self.new_chapter = true;
+                            self.chapter = 1;
+                        } else {
+                            end = true;
+                            chapter_mark = true;
+                        }
+                    }
+                    Token::Marker(Marker::Volume) => {
+                        if self.chapter == -1 {
+                            self.new_volume = true;
+                            self.chapter = 1;
+                        } else {
+                            self.chapter = 0;
+                            end = true;
+                            volume_mark = true;
+                        }
+                    }
+                    Token::Line(l) => {
+                        if self.chapter == -1 {
+                            self.chapter = 0;
+                        }
+                        self.temp[at] = l.len() as u8;
+                        self.temp[at + 1..at + 1 + l.len()].copy_from_slice(l);
+                        at += 1 + l.len();
+                        lines += 1;
+                        self.line += 1;
+                    }
+                }
+                if !(at - start < SECTOR_BYTES && lines < SECTOR_LINES && more && !end && at < BANK_FILL) {
+                    break;
+                }
+            }
+            if lines > 0 {
+                let ch = self.chapter as u16;
+                let flags = if self.new_chapter { 0x8000 } else { 0 } | if self.new_volume { 0x4000 } else { 0 };
+                table.extend(self.sector.to_le_bytes());
+                table.extend((start as u16).to_le_bytes());
+                table.extend(((at - start) as u16).to_le_bytes());
+                table.extend(lines.to_le_bytes());
+                table.extend((ch | flags).to_le_bytes());
+                table.extend(first_line.to_le_bytes());
+                self.sector += 1;
+                self.new_chapter = false;
+                self.new_volume = false;
+            }
+            if chapter_mark {
+                self.new_chapter = true;
+                self.chapter += 1;
+            }
+            if volume_mark {
+                self.chapter = 0;
+                self.new_volume = true;
+            }
+            if !more || (BANK - table.len()).saturating_sub(at) <= BANK_ROOM {
+                break;
+            }
+        }
+        let term = if more { 0x00 } else { 0xFF };
+        table.extend([term, term]);
+        let data_at = (table.len() + 0x20) & 0xFFF0;
+        let records = table.len() - 2;
+        for r in table[..records].chunks_exact_mut(RECORD_LEN) {
+            let off = u16::from_le_bytes([r[2], r[3]]) + data_at as u16;
+            r[2..4].copy_from_slice(&off.to_le_bytes());
+        }
+        out[..table.len()].copy_from_slice(&table);
+        out[data_at..].copy_from_slice(&self.temp[..BANK - data_at]);
+        more
+    }
+}
+
+fn encode_row(glyphs: &mut crate::gba::build::Glyphs, s: &str) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    for c in s.chars() {
+        glyphs.encode(c, &mut out)?;
+    }
+    if out.len() > 255 {
+        return Err(bad(format!("title row {s:?} is too long")));
+    }
+    Ok(out)
+}
+
+/// Build a GB book ROM from source text.
+pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Result<Built, Error> {
+    if template.len() != TEMPLATE_LEN {
+        return Err(Error::Unsupported(format!(
+            "template is {} bytes; only the Makebook 4.92b book.gb ({TEMPLATE_LEN} bytes) is supported",
+            template.len()
+        )));
+    }
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true)?;
+    let titles = [encode_row(&mut layout.glyphs, &opts.title1)?, encode_row(&mut layout.glyphs, &opts.title2)?];
+
+    // Tokens as Makebook's line reader hands them out: markers before the
+    // line they start.
+    let mut tokens = Vec::new();
+    let mut markers = layout.markers.iter().peekable();
+    for (n, l) in layout.lines.iter().enumerate() {
+        while let Some(&(_, m)) = markers.next_if(|(at, _)| *at as usize <= n) {
+            tokens.push(Token::Marker(m));
+        }
+        tokens.push(Token::Line(l));
+    }
+    for &(_, m) in markers {
+        tokens.push(Token::Marker(m));
+    }
+    let mut filler = Filler {
+        tokens: tokens.into_iter().peekable(),
+        titles,
+        temp: vec![0; BANK],
+        sector: 1,
+        chapter: -1,
+        new_chapter: false,
+        new_volume: false,
+        line: 0,
+    };
+
+    let mut rom = template.to_vec();
+    let first_bank = rom.len() / BANK;
+    let mut more = true;
+    while more {
+        let bank = rom.len() / BANK;
+        if bank == MAX_BANKS {
+            return Err(Error::Format("the book doesn't fit in 8 MB".into()));
+        }
+        let mut buf = vec![0u8; BANK];
+        // MBC1 can't reach banks 0x20, 0x40 and 0x60; Makebook leaves them
+        // empty.
+        if !matches!(bank, 0x20 | 0x40 | 0x60) {
+            more = filler.bank(&mut buf);
+        }
+        rom.extend(buf);
+    }
+
+    // Glyphs: ASCII 0x20–0x7F, then the other characters, 0x3FF0 bytes a
+    // bank, skipping banks that are multiples of 0x20.
+    let mut glyph_bytes: Vec<u8> = Vec::new();
+    for c in (0x20u8..=0x7F).map(char::from) {
+        glyph_bytes.extend(font.glyph(c).copied().unwrap_or_default().record());
+    }
+    for (n, &c) in layout.glyphs.extra.iter().enumerate() {
+        match layout.glyphs.tiles.get(&(n as u8)) {
+            Some(bits) => {
+                glyph_bytes.push(16);
+                glyph_bytes.extend(bits);
+            }
+            None => glyph_bytes.extend(font.glyph(c).copied().unwrap_or_default().record()),
+        }
+    }
+    let font_banks = glyph_bytes.len() / FONT_BANK_BYTES + 1;
+    let mut font_bank = 0;
+    for i in 0..font_banks {
+        if (rom.len() / BANK) % 0x20 == 0 {
+            rom.extend(vec![0u8; BANK]);
+        }
+        if i == 0 {
+            font_bank = rom.len() / BANK;
+        }
+        let mut buf = vec![0u8; BANK];
+        let part = &glyph_bytes[(i * FONT_BANK_BYTES).min(glyph_bytes.len())..((i + 1) * FONT_BANK_BYTES).min(glyph_bytes.len())];
+        buf[..part.len()].copy_from_slice(part);
+        rom.extend(buf);
+    }
+    rom.resize((rom.len() / BANK).next_power_of_two() * BANK, 0);
+    if rom.len() > MAX_BANKS * BANK {
+        return Err(Error::Format("the book doesn't fit in 8 MB".into()));
+    }
+
+    // Header.
+    let mut title = [0u8; 15];
+    for (t, c) in title.iter_mut().zip(crate::codepage::encode_cp1252(&opts.cart_title)) {
+        // Makebook capitalizes with the C library's `toupper` on signed
+        // characters; a byte of 0x80 or more comes out 0x80 lower (seen
+        // for ’, 0x92 → 0x12).
+        *t = if c >= 0x80 { c - 0x80 } else { c.to_ascii_uppercase() };
+    }
+    rom[0x134..0x143].copy_from_slice(&title);
+    rom[0x147] = opts.cart_type;
+    rom[0x148] = (rom.len() / 0x8000).trailing_zeros() as u8;
+    rom[0x149] = opts.ram_size;
+    rom[0x150] = opts.option_150;
+    rom[0x151] = font.height;
+    rom[0x152] = font.height;
+    rom[0x153..0x155].copy_from_slice(&(first_bank as u16).to_le_bytes());
+    rom[0x155..0x157].copy_from_slice(&(font_bank as u16).to_le_bytes());
+    rom[0x157..0x15B].copy_from_slice(&[1, 0, 2, 0]);
+    rom[0x15B] = opts.option_15b;
+    rom[0x15C..0x160].copy_from_slice(&filler.line.to_le_bytes());
+    let sum = rom[0x134..0x14D].iter().fold(0x19u8, |a, &b| a.wrapping_add(b));
+    rom[0x14D] = sum.wrapping_neg();
+    rom[0x14E] = 0;
+    rom[0x14F] = 0;
+    let total = rom.iter().fold(0u16, |a, &b| a.wrapping_add(u16::from(b)));
+    rom[0x14E..0x150].copy_from_slice(&total.to_be_bytes());
+
+    Ok(Built { rom, lines: layout.lines, warnings: layout.warnings, glyphs: layout.glyphs.extra })
+}

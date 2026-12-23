@@ -157,9 +157,9 @@ length byte followed by that many bytes. In a line:
 
 ### Layout (how Makebook 4.92 wraps text)
 
-Verified by rebuilding 27 books byte for byte (default settings, 12 px
-font); every other book in the corpus differs for a known reason (an edited
-source, a GB book, or the compressor bug below).
+Verified by rebuilding 27 GBA books byte for byte (default settings, 12 px
+font); every other GBA book in the corpus differs for a known reason (an
+edited source or the compressor bug below).
 
 - **Paragraphs.** In the source, a single newline is a space and two
   newlines end a paragraph (Makebook also has a one-newline option). Each
@@ -365,12 +365,134 @@ A song that can't be read or converted is left out with "Error in file
 
 ## GB book ROMs
 
-Not examined yet for 4.92b. The 2.3b engine (`book.asm`) is a 64 KB MBC1 ROM
-titled `GB CLASSICS`; the 4.92b template is 128 KB with MBC1 + RAM.
+Verified by rebuilding 14 of the 18 Makebook 4.92 GB books in the corpus
+byte for byte, apart from the stale bytes noted below. Three of the other
+four have sources edited after they were built; the fourth is a wrapping
+case described under "Layout". (The 2.3b engine, `book.asm`, is an older
+64 KB MBC1 format, not covered here.)
+
+### Overall layout
+
+1. Banks 0–7: the template `book.gb` (128 KB, titled `GB CLASSICS`), copied
+   whole.
+2. From bank 8: text banks. Banks 0x20, 0x40 and 0x60 are left as zeros;
+   the text skips them.
+3. Then the glyph banks. A zero bank is put first if the next bank number
+   is a multiple of 0x20.
+4. Zeros, up to a power-of-two size.
+
+### Header
+
+| Offset | Value |
+|---|---|
+| 0x134–0x142 | cartridge title, 15 bytes, zero-padded (see below) |
+| 0x147 | cartridge type: 0x1B (MBC5 + RAM + battery) |
+| 0x148 | ROM size code: log2(size / 32 KB) |
+| 0x149 | RAM size: 0x01 |
+| 0x14D | header checksum: −(0x19 + sum of 0x134–0x14C), as usual |
+| 0x14E–0x14F | global checksum, big-endian, as usual |
+| 0x150 | 0 in every sample (a dialog option, meaning unknown) |
+| 0x151 | font height |
+| 0x152 | line height: the font height again |
+| 0x153–0x154 | first text bank (8), u16 LE |
+| 0x155–0x156 | first glyph bank, u16 LE |
+| 0x157–0x15A | `01 00 02 00` |
+| 0x15B | 3 in every sample (a dialog option, meaning unknown) |
+| 0x15C–0x15F | number of text lines (not counting the title rows), u32 LE |
+
+Makebook capitalizes the cartridge title with the C library's `toupper`
+on signed characters, so a byte of 0x80 or more comes out 0x80 lower (’,
+0x92, becomes 0x12). In the samples, the title is "BR" and the first 13
+characters of the book's title, padded with spaces.
+
+### Text banks
+
+Each text bank starts with a table of 14-byte sector records, ended by
+`00 00`, or by `FF FF` in the last text bank:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | sector number, from 1 |
+| 2 | 2 | offset of the sector in the bank |
+| 4 | 2 | length in bytes |
+| 6 | 2 | number of lines |
+| 8 | 2 | chapter number in the volume; bit 0x8000 = a chapter starts here, 0x4000 = a volume starts here |
+| 10 | 4 | number of the sector's first text line |
+
+A bank's first sector starts at `(table length + 2 + 0x20) & ~0xF`; the
+sectors follow one another. A sector is a run of lines, each a length byte
+and then the line's bytes, uncompressed. Sector 1 starts with two title
+rows (the book's title and author lines, in the same encoding). They count
+in the sector's line count but not in the line numbers.
+
+Lines are encoded as on the GBA: printable ASCII as itself, other
+characters as `80 nn` (glyph 0x60 + nn, numbered in order of first use,
+the title rows last), and `01 x` to set the pen. GB books have no
+pictures in the GBA sense, links or songs (see "Pictures" below).
+
+**Filling** (Makebook's `FillBank`). A sector takes lines while it holds
+fewer than 0xF80 bytes and fewer than 99 lines, and the bank holds less than
+0x3F00 bytes. A bank takes another sector while more than 200 bytes are
+free. A `~c` or `~v` line ends the sector before it, so it starts a new
+one:
+
+- The chapter count starts at −1, and the first text line sets it to 0.
+- `~c` while it is −1 sets the chapter flag and the count to 1. Otherwise
+  it ends the sector, and the next sector gets the chapter flag and the
+  count plus 1.
+- `~v` while it is −1 sets the volume flag and the count to 1. Otherwise
+  it sets the count to 0 at once (in the record of the sector it ends) and
+  ends the sector, and the next sector gets the volume flag.
+- At the end of the text, a sector with no lines gets an empty one.
+- A sector with no lines makes no record. The flags are cleared by the
+  next record written.
+
+Makebook builds each bank in a buffer it never clears and writes the
+buffer out whole, so the rest of each bank after its last sector holds
+whatever an earlier, fuller bank left there. Our builder writes zeros.
+
+### Glyph banks
+
+Glyph records in the font's v1 form (33 bytes: width, then 16 rows of two
+bytes): ASCII 0x20–0x7F, then the book's other glyphs by number. 0x3FF0
+bytes (496 records) fill a bank, followed by 16 zero bytes. There are
+`floor(records × 33 / 0x3FF0) + 1` glyph banks.
+
+### Layout
+
+As on the GBA (see "Layout" above), with the GB's sizes: a 160 px screen,
+words wrapping at x ≤ 158 (159 on an indented first line), and the word
+cutter taking characters while the width counted twice is under 159, with
+hyphens from 150. A character taken in the hyphen zone is stored as one
+byte (`(char) c` in 2.3b's `GetWord`), so one above U+00FF becomes its low
+byte: ” (U+201D) becomes U+001D, a glyph of its own. This happens on the
+GBA too. Link, song and target markup and `~t` are left out.
+
+One case isn't reproduced: in Narnia, Makebook keeps the cut piece
+`“OH-MY-FATHER-AND--` on its paragraph's indented first line (169 px
+wide), where in six other cases the cut piece wraps and leaves an
+indent-only line. That one is the only case where the character taken in
+the hyphen zone is itself a hyphen.
+
+### Pictures
+
+The GB reader takes only uncompressed 1-bit BMPs (`~b{file}`). The picture
+is cut into tiles 16 pixels wide and one line (the font height) high. Each
+tile becomes a glyph of its own, numbered like a character (`80 nn`).
+Tiles are never shared, even blank ones. A tile's record is width 16 and
+then its rows, two bytes a row, with the BMP's bits copied as they are:
+the palette is ignored, so a 1 bit is drawn dark. Rows the tile doesn't fill are zero. Each row of tiles
+is a line starting `01 x`, with x centering the tiles (0 for the 160 px
+wide pictures in the samples). Lines around the picture follow the GBA's
+rules, so the text after it continues unindented.
+
+A JPEG in a GB book becomes two empty, indented lines (`01 0D`). The text
+after it is indented, as at a paragraph start, and so is the empty line
+that closes its paragraph. This was seen for one 96×96 JPEG.
 
 ## Markup
 
-Tags in the source text (4.92b, GBA):
+Tags in the source text (4.92b; a GB book drops the link and song tags):
 
 | Tag | Meaning |
 |---|---|

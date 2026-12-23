@@ -14,14 +14,24 @@ use crate::midi::{self, Song};
 
 use crate::Error;
 
-/// Where line wrapping stops: a word fits if the line then ends at x ≤ 238.
-const WRAP_LIMIT: u32 = 238;
-/// Makebook's word reader cuts words at this width (see `Layout::cut`).
-const CUT_LIMIT: u32 = 239;
-/// ... adding a hyphen from this width on. Only known to be in 229..=233;
-/// 230 keeps the distance below `CUT_LIMIT` of Makebook 2.3b's GB values
+/// Line widths for a screen.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Screen {
+    /// Screen width, for centring pictures.
+    pub width: u32,
+    /// Where line wrapping stops: a word fits if the line then ends at
+    /// x ≤ `wrap` (one more on an indented first line).
+    pub wrap: u32,
+    /// Makebook's word reader cuts words at this width (see `Layout::cut`).
+    pub cut: u32,
+    /// ... adding a hyphen from this width on.
+    pub hyphen_from: u32,
+}
+
+/// The GBA's limits. The hyphen limit is only known to be in 229..=233;
+/// 230 keeps the distance below the cut limit of Makebook 2.3b's GB values
 /// (159 and 150).
-const HYPHEN_FROM: u32 = 230;
+pub(crate) const GBA_SCREEN: Screen = Screen { width: 240, wrap: 238, cut: 239, hyphen_from: 230 };
 /// How far past the wrap limit a wrapped line's trailing space may reach
 /// and still be kept. (Being confirmed against sample books.)
 const SPACE_SLACK: u32 = 0;
@@ -29,8 +39,6 @@ const SPACE_SLACK: u32 = 0;
 const BLOCK_LIMIT: usize = 4096;
 /// Lines per entry of the line lookup table.
 const LOOKUP_STEP: usize = 16;
-/// Screen width, for centring pictures.
-const SCREEN_WIDTH: u32 = 240;
 /// File offset where the book data starts in the 4.92b template.
 const TEMPLATE_LEN: usize = 0x1FC0E;
 /// Length of the instrument table at the start of `midiinst.dat`; the
@@ -326,13 +334,30 @@ fn jpeg_size(d: &[u8]) -> Option<(u32, u32)> {
 
 /// Assigns `80 nn` glyph numbers in order of first appearance.
 #[derive(Default)]
-struct Glyphs {
-    extra: Vec<char>,
+pub(crate) struct Glyphs {
+    /// The characters by number; a picture tile shows as U+FFFC.
+    pub extra: Vec<char>,
     index: HashMap<char, u8>,
+    /// GB picture tiles by glyph number: 16 pixels wide, two bytes a row.
+    pub tiles: HashMap<u8, [u8; 32]>,
 }
 
 impl Glyphs {
-    fn encode(&mut self, c: char, out: &mut Vec<u8>) -> Result<(), Error> {
+    /// Number a picture tile. Tiles are never shared, even blank ones.
+    pub fn tile(&mut self, bits: [u8; 32], out: &mut Vec<u8>) -> Result<(), Error> {
+        let n = self.next()?;
+        self.extra.push(TILE);
+        self.tiles.insert(n, bits);
+        out.extend([0x80, n]);
+        Ok(())
+    }
+
+    fn next(&self) -> Result<u8, Error> {
+        u8::try_from(self.extra.len())
+            .map_err(|_| Error::Unsupported("more than 256 glyphs beyond ASCII (counting GB picture tiles)".into()))
+    }
+
+    pub fn encode(&mut self, c: char, out: &mut Vec<u8>) -> Result<(), Error> {
         if (' '..='\u{7F}').contains(&c) {
             out.push(c as u8);
             return Ok(());
@@ -340,8 +365,7 @@ impl Glyphs {
         let n = match self.index.get(&c) {
             Some(&n) => n,
             None => {
-                let n = u8::try_from(self.extra.len())
-                    .map_err(|_| Error::Unsupported("more than 256 non-ASCII characters".into()))?;
+                let n = self.next()?;
                 self.extra.push(c);
                 self.index.insert(c, n);
                 n
@@ -352,12 +376,27 @@ impl Glyphs {
     }
 }
 
+/// How a picture tile shows in [`Glyphs::extra`].
+pub(crate) const TILE: char = '\u{FFFC}';
+
+/// A marker that starts a GB sector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Marker {
+    Volume,
+    Chapter,
+}
+
 /// Lays paragraphs out into engine lines.
-struct Layout<'a> {
+pub(crate) struct Layout<'a> {
+    screen: Screen,
+    /// Laying out for the GB reader (no links, pictures or songs).
+    gb: bool,
+    /// `~v` and `~c` in text order, with the line they apply to.
+    pub markers: Vec<(u32, Marker)>,
     font: &'a Font,
     indent: u8,
-    glyphs: Glyphs,
-    lines: Vec<Vec<u8>>,
+    pub glyphs: Glyphs,
+    pub lines: Vec<Vec<u8>>,
     /// Link start code to repeat at the start of a continuation line.
     open_link: Option<Vec<u8>>,
     link_ids: HashMap<String, u32>,
@@ -374,7 +413,7 @@ struct Layout<'a> {
     splash_song: Option<u32>,
     cover_song: Option<u32>,
     text_music: Vec<(u32, u32)>,
-    warnings: Vec<String>,
+    pub warnings: Vec<String>,
     base_dir: PathBuf,
 }
 
@@ -464,8 +503,14 @@ impl Layout<'_> {
             Item::Target(name) => {
                 self.targets.entry(name.clone()).or_insert(line_no);
             }
-            Item::NoIndent => self.headings.push(line_no),
-            Item::Volume => self.volumes.push(line_no),
+            Item::NoIndent => {
+                self.headings.push(line_no);
+                self.markers.push((line_no, Marker::Chapter));
+            }
+            Item::Volume => {
+                self.volumes.push(line_no);
+                self.markers.push((line_no, Marker::Volume));
+            }
             Item::Index => {
                 self.index_line.get_or_insert(line_no);
             }
@@ -482,19 +527,37 @@ impl Layout<'_> {
         let has_content = |seg: &[Item]| seg.iter().any(|i| !matches!(i, Item::Space));
         let mut segment: Vec<Item> = Vec::new();
         let mut first = true;
+        // On GB, the text after a picture is indented like a paragraph's.
+        let mut indent_next = false;
         for item in &para.items {
             if let Item::Picture(path) = item {
                 if has_content(&segment) {
-                    self.text(&segment, first, false)?;
+                    self.text(&segment, first || indent_next, false)?;
                 }
                 segment.clear();
-                self.picture(path)?;
+                if self.gb && !self.gb_picture(path)? {
+                    // A GB book takes only 1-bit BMPs. Makebook 4.92b puts
+                    // two empty, indented lines in place of a JPEG (seen for
+                    // a 96×96 one; whether the count depends on the picture
+                    // is unknown), and indents the text after it.
+                    for _ in 0..2 {
+                        self.lines.push(vec![0x01, self.indent]);
+                    }
+                    indent_next = true;
+                    let w = "JPEG pictures are left out of GB books, as blank lines: use 1-bit BMPs";
+                    if !self.warnings.iter().any(|x| x == w) {
+                        self.warnings.push(w.into());
+                    }
+                } else if !self.gb {
+                    self.picture(path)?;
+                }
                 first = false;
             } else if let Item::Break = item {
                 // A line without text isn't ended; its codes carry over.
                 if segment.iter().any(|i| matches!(i, Item::Char(_))) {
-                    self.text(&std::mem::take(&mut segment), first, true)?;
+                    self.text(&std::mem::take(&mut segment), first || indent_next, true)?;
                     first = false;
+                    indent_next = false;
                 } else {
                     segment.retain(|i| !matches!(i, Item::Space));
                 }
@@ -503,7 +566,11 @@ impl Layout<'_> {
             }
         }
         if has_content(&segment) || (!first && para.terminated) {
-            self.text(&segment, first, true)?;
+            if indent_next && !has_content(&segment) {
+                self.lines.push(vec![0x01, self.indent]);
+            } else {
+                self.text(&segment, first || indent_next, true)?;
+            }
         }
         for _ in 0..para.blank_after {
             self.lines.push(vec![0x01, self.indent]);
@@ -511,11 +578,67 @@ impl Layout<'_> {
         Ok(())
     }
 
+    /// Lay out a GB picture as glyphs: the 1-bit BMP is cut into tiles 16
+    /// pixels wide and a line high, each a glyph of its own, with the bits
+    /// copied as they are (palette ignored, so a 1 bit is drawn dark). One
+    /// line of tiles per text line, starting `01 x`. False if the file isn't
+    /// a BMP.
+    fn gb_picture(&mut self, path: &str) -> Result<bool, Error> {
+        let full = self.base_dir.join(path);
+        let d = std::fs::read(&full).map_err(|e| Error::Format(format!("can't read picture {}: {e}", full.display())))?;
+        if !d.starts_with(b"BM") {
+            return Ok(false);
+        }
+        let bad = || Error::Unsupported(format!("{}: a GB book takes only uncompressed 1-bit BMPs", full.display()));
+        let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let data_at = u32_at(10).ok_or_else(bad)? as usize;
+        let width = u32_at(18).ok_or_else(bad)? as i32;
+        let height = u32_at(22).ok_or_else(bad)? as i32;
+        if d.get(28..30) != Some(&[1, 0]) || u32_at(30) != Some(0) || width <= 0 || height == 0 {
+            return Err(bad());
+        }
+        let (w, h) = (width as usize, height.unsigned_abs() as usize);
+        if w > self.screen.width as usize {
+            return Err(Error::Format(format!("picture {} is wider than {} pixels", full.display(), self.screen.width)));
+        }
+        let row_len = w.div_ceil(32) * 4;
+        // Pixel row y, top first, as 16-bit tile columns (bits past the
+        // width cleared).
+        let row = |y: usize| -> Option<Vec<u8>> {
+            let src = if height > 0 { h - 1 - y } else { y };
+            let mut r = d.get(data_at + src * row_len..data_at + (src + 1) * row_len)?.to_vec();
+            r.resize(w.div_ceil(16) * 2, 0);
+            for x in w..r.len() * 8 {
+                r[x / 8] &= !(0x80 >> (x % 8));
+            }
+            Some(r)
+        };
+        let line_height = usize::from(self.font.height);
+        let tiles_across = w.div_ceil(16);
+        let x = ((self.screen.width as usize - tiles_across * 16) / 2) as u8;
+        for strip in 0..h.div_ceil(line_height) {
+            let rows: Vec<Vec<u8>> = (strip * line_height..((strip + 1) * line_height).min(h))
+                .map(row)
+                .collect::<Option<_>>()
+                .ok_or_else(bad)?;
+            let mut line = vec![0x01, x];
+            for t in 0..tiles_across {
+                let mut bits = [0u8; 32];
+                for (y, r) in rows.iter().enumerate().take(16) {
+                    bits[2 * y..2 * y + 2].copy_from_slice(&r[2 * t..2 * t + 2]);
+                }
+                self.glyphs.tile(bits, &mut line)?;
+            }
+            self.lines.push(line);
+        }
+        Ok(true)
+    }
+
     fn picture(&mut self, path: &str) -> Result<(), Error> {
         let pic = load_picture(&self.base_dir.join(path))?;
         let n = self.pictures.len() as u16;
         let strips = pic.height.div_ceil(u32::from(self.font.height));
-        let x = (SCREEN_WIDTH.saturating_sub(pic.width) / 2) as u8;
+        let x = (self.screen.width.saturating_sub(pic.width) / 2) as u8;
         for s in 0..strips {
             let mut line = vec![0x01, x, 0x03];
             line.extend(n.to_le_bytes());
@@ -535,8 +658,8 @@ impl Layout<'_> {
     /// a space, whose width it subtracts at the end.
     fn cut(&self, word: Word, followed_by_space: bool) -> Vec<Word> {
         let n_chars = word.items.iter().filter(|i| matches!(i, Item::Char(_))).count();
-        if word.width + 2 * 8 < CUT_LIMIT || n_chars == 0 {
-            return vec![word]; // well short of the limit (no glyph is wider than 8)
+        if word.width + 2 * 16 < self.screen.cut || n_chars == 0 {
+            return vec![word]; // well short of the limit (no glyph is wider than 16)
         }
         let char_width = |i: &Item| match i { Item::Char(c) => Some(self.width(*c)), _ => None };
         let end_width = if followed_by_space { self.width(' ') } else { 0 };
@@ -555,7 +678,7 @@ impl Layout<'_> {
             let mut cur = Some(start);
             while let Some(c) = cur {
                 let w = char_width(&items[c]).unwrap();
-                if s + w >= CUT_LIMIT {
+                if s + w >= self.screen.cut {
                     break;
                 }
                 // Take the character and any codes up to the next one.
@@ -564,7 +687,16 @@ impl Layout<'_> {
                 piece.items.extend(items[copied..upto].iter().cloned());
                 copied = upto;
                 let next_w = next.map_or(end_width, |n| char_width(&items[n]).unwrap());
-                if s >= HYPHEN_FROM {
+                if s >= self.screen.hyphen_from {
+                    // Here Makebook stores the character as a single byte
+                    // (`(char) c` in 2.3b's GetWord), so one above U+00FF
+                    // becomes its low byte: ” (U+201D) turns into U+001D.
+                    let at = piece.items.len() - (upto - c);
+                    if let Item::Char(ch) = piece.items[at] {
+                        if u32::from(ch) > 0xFF {
+                            piece.items[at] = Item::Char(char::from(u32::from(ch) as u8));
+                        }
+                    }
                     if next.is_some() {
                         piece.items.insert(piece.items.len() - (upto - c - 1), Item::Char('-'));
                         s += next_w;
@@ -650,7 +782,7 @@ impl Layout<'_> {
         self.lines.push(Vec::new()); // placeholder for the line being built
         for (word, space_after) in words {
             let has_chars = word.width > 0 || word.items.iter().any(|i| matches!(i, Item::Char(_)));
-            let limit = WRAP_LIMIT + u32::from(first_line && indented);
+            let limit = self.screen.wrap + u32::from(first_line && indented);
             let extra = if pending_space { space } else { 0 };
             // Wrap if the word doesn't fit, unless the line is still empty
             // (x = 0). An indented line counts as started.
@@ -684,7 +816,7 @@ impl Layout<'_> {
             pending_space = space_after;
         }
         // A trailing space is kept only if it fits, like a word.
-        if pending_space && x + space <= WRAP_LIMIT + u32::from(first_line && indented) + SPACE_SLACK {
+        if pending_space && x + space <= self.screen.wrap + u32::from(first_line && indented) + SPACE_SLACK {
             line.push(b' ');
         }
         *self.lines.last_mut().unwrap() = line;
@@ -721,17 +853,23 @@ pub struct Built {
     pub glyphs: Vec<char>,
 }
 
-/// Build a book ROM from source text.
-pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Result<Built, Error> {
-    if template.len() != TEMPLATE_LEN {
-        return Err(Error::Unsupported(format!(
-            "template is {} bytes; only the Makebook 4.92b book.gba ({TEMPLATE_LEN} bytes) is supported",
-            template.len()
-        )));
-    }
+/// Lay source text out into engine lines. `gb`: for the GB reader, which
+/// has no links, pictures or songs (their markup is dropped).
+pub(crate) fn lay_out<'a>(
+    font: &'a Font,
+    source: &str,
+    newlines_per_paragraph: usize,
+    indent: u8,
+    base_dir: &std::path::Path,
+    screen: Screen,
+    gb: bool,
+) -> Result<Layout<'a>, Error> {
     let mut layout = Layout {
+        screen,
+        gb,
+        markers: Vec::new(),
         font,
-        indent: opts.indent,
+        indent,
         glyphs: Glyphs::default(),
         lines: Vec::new(),
         open_link: None,
@@ -747,11 +885,34 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
         cover_song: None,
         text_music: Vec::new(),
         warnings: Vec::new(),
-        base_dir: opts.base_dir.clone(),
+        base_dir: base_dir.to_owned(),
     };
-    for p in parse(source, opts.newlines_per_paragraph) {
+    let mut dropped = false;
+    for mut p in parse(source, newlines_per_paragraph) {
+        if gb {
+            let before = p.items.len();
+            p.items.retain(|i| {
+                !matches!(i, Item::LinkStart(_) | Item::PlayStart(_) | Item::LinkEnd | Item::Music(..) | Item::Target(_))
+            });
+            dropped |= p.items.len() != before;
+        }
         layout.paragraph(&p)?;
     }
+    if dropped {
+        layout.warnings.push("links and songs are left out: the GB reader has none".into());
+    }
+    Ok(layout)
+}
+
+/// Build a book ROM from source text.
+pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Result<Built, Error> {
+    if template.len() != TEMPLATE_LEN {
+        return Err(Error::Unsupported(format!(
+            "template is {} bytes; only the Makebook 4.92b book.gba ({TEMPLATE_LEN} bytes) is supported",
+            template.len()
+        )));
+    }
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false)?;
     let lines = layout.lines.clone();
     // The title and author are encoded like text (`80 nn` for characters
     // outside ASCII), numbering any new glyphs after the text's.

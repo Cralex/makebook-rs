@@ -1,7 +1,7 @@
 # makebook-rs
 
 A cross-platform reimplementation of **Makebook**, Pat Crowe's tool for turning
-text into ebook ROMs for the Game Boy Color and Game Boy Advance. The goal is
+text into ebook ROMs for the Game Boy, Game Boy Color and Game Boy Advance. The goal is
 compatibility with Makebook 4.92b's files and features, and a codebase that
 can go further.
 
@@ -22,12 +22,16 @@ Early work. What works today:
 - Songs: MIDI files converted as Makebook converts them, for play links
   (`~p`) and splash, cover and background music (`~ms`, `~mc`, `~mt`).
   Books with songs also need `midiinst.dat` from your copy of Makebook.
+- Building GB books from text, with `book.gb` from Makebook 4.92b: the same
+  layout, chapters and volumes, and 1-bit BMP pictures. GB books have no
+  links or songs. Books rebuild byte for byte the same as Makebook's, apart
+  from leftover bytes at the end of each bank (see `docs/formats.md`).
 
-Not yet: GB books, and right-to-left and CJK text.
+Not yet: right-to-left and CJK text.
 
 Planned:
 
-1. GB books and the remaining text features.
+1. The remaining text features.
 2. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
 3. New, freely licensed GB and GBA reader engines, so no original files are
@@ -41,6 +45,8 @@ Planned:
 
 ```sh
 cargo run --release -- book build mybook.txt --template book.gba --font Font_12.gbf \
+    --title "My Book" --author "by Me"
+cargo run --release -- book build mybook.txt --template book.gb --font Font_16.gbf \
     --title "My Book" --author "by Me"
 cargo run -- book text mybook.gba
 cargo run -- font info Font_12.gbf

@@ -6,6 +6,7 @@
 
 pub mod codepage;
 pub mod font;
+pub mod gb;
 pub mod gba;
 pub mod midi;
 

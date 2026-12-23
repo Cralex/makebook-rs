@@ -1,0 +1,94 @@
+//! A GB book from a synthetic template, font and picture (no reference
+//! files needed: the template is a blank stand-in of the right size).
+
+use makebook::gb::{build, Book, Options, BANK};
+use makebook::Font;
+
+/// An uncompressed 1-bit BMP, 32×24, bottom-up: the top row is
+/// `F0 0F AA 55`, the rest blank.
+fn bmp() -> Vec<u8> {
+    let (w, h, row_len) = (32u32, 24u32, 4usize);
+    let mut f = b"BM".to_vec();
+    f.extend((62 + row_len as u32 * h).to_le_bytes());
+    f.extend([0; 4]);
+    f.extend(62u32.to_le_bytes());
+    f.extend(40u32.to_le_bytes());
+    f.extend(w.to_le_bytes());
+    f.extend(h.to_le_bytes());
+    f.extend(1u16.to_le_bytes()); // planes
+    f.extend(1u16.to_le_bytes()); // bits per pixel
+    f.extend([0; 4]); // no compression
+    f.extend((row_len as u32 * h).to_le_bytes());
+    f.extend([0; 8]);
+    f.extend(2u32.to_le_bytes());
+    f.extend([0; 4]);
+    f.extend([0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0]); // white, black
+    for y in (0..h).rev() {
+        f.extend(if y == 0 { [0xF0, 0x0F, 0xAA, 0x55] } else { [0; 4] });
+    }
+    f
+}
+
+#[test]
+fn chapters_volumes_and_a_picture() {
+    let dir = std::env::temp_dir().join(format!("makebook-gb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p.bmp"), bmp()).unwrap();
+
+    let mut font = Font::new("test", 12);
+    for g in font.glyphs.iter_mut().take(0x80).skip(0x20) {
+        g.width = 6;
+    }
+    let opts = Options {
+        cart_title: "BRtest".into(),
+        title1: "T".into(),
+        title2: "A".into(),
+        base_dir: dir.clone(),
+        ..Default::default()
+    };
+    let text = "~vPart\n\nFirst para.\n\n~cOne\n\nText ~b{p.bmp} after.\n\n~cTwo\n\nEnd.\n";
+    let built = build(&vec![0; 0x20000], &font, text, &opts).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(built.warnings.is_empty(), "{:?}", built.warnings);
+
+    let rom = &built.rom;
+    let book = Book::new(rom).unwrap();
+    let lines: Vec<Vec<u8>> = book.lines().unwrap().into_iter().map(|(_, l)| l).collect();
+    let expected: Vec<&[u8]> = vec![
+        b"T",
+        b"A",
+        b"Part ",
+        b"\x01\x0dFirst para. ",
+        b"One ",
+        b"\x01\x0dText ",
+        // Two tiles across, centered at x = 64; tiles numbered 80 00…
+        &[0x01, 0x40, 0x80, 0x00, 0x80, 0x01],
+        &[0x01, 0x40, 0x80, 0x02, 0x80, 0x03],
+        b"after. ",
+        b"Two ",
+        b"\x01\x0dEnd. ",
+    ];
+    assert_eq!(lines, expected);
+
+    // Sectors: the volume starts sector 1 (count 1), each `~c` a new one.
+    let banks = book.banks().unwrap();
+    let sectors: Vec<_> = banks.iter().flat_map(|(_, s)| s.iter().map(|s| (s.lines, s.chapter, s.first_line))).collect();
+    assert_eq!(sectors, [(4, 0x4001, 0), (5, 0x8002, 2), (2, 0x8003, 7)]);
+
+    // Header.
+    assert_eq!(&rom[0x134..0x143], b"BRTEST\0\0\0\0\0\0\0\0\0");
+    assert_eq!(rom[0x151], 12);
+    assert_eq!(u32::from_le_bytes(rom[0x15C..0x160].try_into().unwrap()), 9);
+    let header = rom[0x134..0x14D].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    assert_eq!(rom[0x14D], 0u8.wrapping_sub(0x19).wrapping_sub(header));
+    let sum = rom.iter().enumerate().filter(|(i, _)| !(0x14E..0x150).contains(i)).fold(0u16, |a, (_, &b)| a.wrapping_add(u16::from(b)));
+    assert_eq!(u16::from_be_bytes([rom[0x14E], rom[0x14F]]), sum);
+
+    // The tiles follow ASCII in the glyph bank: width 16, the BMP's bits.
+    let glyphs = usize::from(u16::from_le_bytes([rom[0x155], rom[0x156]])) * BANK;
+    let tile = |n: usize| &rom[glyphs + 33 * (0x60 + n)..][..33];
+    assert_eq!(&tile(0)[..3], [16, 0xF0, 0x0F]);
+    assert_eq!(&tile(1)[..3], [16, 0xAA, 0x55]);
+    assert!(tile(2)[1..].iter().all(|&b| b == 0));
+    assert_eq!(rom.len().count_ones(), 1);
+}

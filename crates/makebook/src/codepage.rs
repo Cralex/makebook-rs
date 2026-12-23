@@ -27,6 +27,16 @@ pub fn decode_cp1252(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Encode text in Windows-1252; characters it lacks become `?`.
+pub fn encode_cp1252(s: &str) -> Vec<u8> {
+    s.chars()
+        .map(|c| match u32::from(c) {
+            0..=0x7F | 0xA0..=0xFF => c as u8,
+            _ => CP1252_HIGH.iter().position(|&h| h == Some(c)).map_or(b'?', |i| 0x80 + i as u8),
+        })
+        .collect()
+}
+
 /// Decode source text: UTF-8 if it has a byte-order mark or is valid UTF-8
 /// with non-ASCII characters, otherwise Windows-1252 (Makebook's default).
 pub fn decode_source(bytes: &[u8]) -> String {
