@@ -62,16 +62,56 @@ with patches, followed by the book data, padded to a power-of-two size.
 Patched in the template:
 
 - `0xA0–0xAB`: game title (for example `BRFONTCHARS`); `0xBD` header checksum.
-- `0x10000` onward: a configuration block. Seen so far:
-  - pointers into the book data (`0x08xxxxxx` ROM addresses);
-  - constants `ffffffff 78563412 78563412 f0debc9a`;
-  - `0x100A0`: a name, `Administrator` in both samples (probably the
-    registered user or the Windows user name);
-  - `0x10100`: the book title as a length-prefixed string;
-  - `0x10200`: the author line as a length-prefixed string.
+- `0x10000` onward: a table of 32-bit fields that the engine reads through
+  the base address `0x08010000`. Pointers are GBA ROM addresses
+  (`0x08000000` + file offset).
 
-The layout of the book data (text, line index, glyphs, pictures, MIDI,
-compression) is not decoded yet.
+The template keeps fixed data in this area: `0x10100` title and `0x10200`
+author line (length-prefixed strings), `0x10300` colour-scheme palettes
+(BGR555), `0x10500` status-bar font tiles. The book data that Makebook adds
+starts right after the template (offset `0x1FC10` in 4.92b).
+
+Fields, from the two sample books and from which engine functions read
+them (meanings marked ? are guesses still to confirm):
+
+| Field | Template | Samples | Meaning |
+|---|---|---|---|
+| +0x04 | `4876` | varies | registration (see below) |
+| +0x08 | `0c` | `0c` | ? |
+| +0x0C | `14` | `15` | ? |
+| +0x14 | `08010500` | same | status-bar font tiles |
+| +0x18 | `08012d00` | same | ? fixed table in template |
+| +0x20 | `0b` | `0b` | ? |
+| +0x24 | `08010300` | same | colour palettes |
+| +0x28 | in template | varies | pointer: start of glyph data? |
+| +0x2C | `08010100` | same | title |
+| +0x30 | `08010200` | same | author |
+| +0x34 | pointer | varies | pointer: line table? |
+| +0x38 | `2ae` | `0b`, `1e` | line count; read by most display code |
+| +0x3C | pointer | varies | pointer: ? |
+| +0x40 | `10` | `10` | ? |
+| +0x44–0x4C | pointers | vary | pointers: ? |
+| +0x50, +0x54 | `080100f0`, `3` | same | splash screen table and count? |
+| +0x58, +0x5C | 0 | vary | ? |
+| +0x60 | 0 | `0`, `1` | picture count (picTest has one picture) |
+| +0x64 | 0 | end of data | ? |
+| +0x68 | `080149da` | same | ? fixed table in template |
+| +0x6C–0x78 | 0 | constants | registration (see below) |
+| +0x7C, +0x80 | 0 | vary | offset table and base: entry *i* is `base + table[i]`, −1 = none (index marks?) |
+| +0x84 | 0 | 0 | ? |
+| +0x88 | 0 | 0 | ? |
+| +0x90 | 0 | end of data | pointer to records starting with −1 or values (bookmarks/links?) |
+| +0x94 | 0 | 0 | ? |
+| +0xA0 | 0 | `Administrator` | user name (string) |
+
+**Registration.** Fields +0x04 and +0x6C–0x78 carry Makebook's registration
+status, which unlocks the "registered" features in this engine. This project
+does not reproduce or document the registered values: it writes values that
+the engine treats as unregistered, as the unregistered Makebook does. Tests
+that compare against the sample books ignore these fields.
+
+The layout of the book data itself (text encoding and compression, line
+table, glyphs, pictures, MIDI) is not decoded yet.
 
 ## GB book ROMs
 
