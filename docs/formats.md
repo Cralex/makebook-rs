@@ -228,8 +228,37 @@ height (12 for Font_12).
 - +0x58/+0x5C/+0x60: picture table and count. A JPEG picture record is
   `02 ww hh` followed by the JPEG file unchanged (`~b{file.jpg}`).
 
-The rest of the book data (MIDI, index marks, bitmap pictures) is not
-decoded yet.
+- +0x64: all link-target lines in ascending order (−1 terminated is not
+  used; the table ends where +0x7C begins).
+- +0x7C: song offset table, one u32 per song, relative to +0x80.
+- +0x80: song data. Each song is a standard MIDI file (`MThd` …) with a
+  short prefix (one byte, `09` in the Harry Potter book; not decoded).
+- +0x84: number of songs.
+- +0x88: MIDI instrument table (696 bytes) and +0x8C: instrument samples
+  (54,160 bytes); together these are Makebook's `midiinst.dat`, included
+  only in books with songs.
+- +0x90: records filled with `FF` (36 bytes in most books); probably
+  default bookmark slots. Not decoded.
+
+### Order of the book data
+
+After the template, Makebook writes: line lookup table (+0x3C), block
+records (+0x44), link targets (+0x48), volume starts (+0x4C), text
+(+0x34), glyphs (+0x28), picture table (+0x58), picture data (+0x5C),
+sorted targets (+0x64), song offsets (+0x7C), songs (+0x80), MIDI
+instruments (+0x88) and samples (+0x8C), then the +0x90 records. Books made
+with the "fix size" option are padded with `FF` to a power of two.
+
+### Grouping and glyph numbering
+
+- Lines go into blocks greedily: a block takes lines while its
+  decompressed size (each line is 1 + length bytes) stays at or under
+  4,096 bytes. (Checked against every block of 28 books.)
+- Non-ASCII characters are numbered (`80 nn`) in order of first appearance
+  in the book.
+
+Not decoded yet: bitmap pictures, the song prefix, the +0x90 records,
+and why a few blocks are stored uncompressed.
 
 ## GB book ROMs
 
