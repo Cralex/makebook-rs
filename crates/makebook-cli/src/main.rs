@@ -16,15 +16,51 @@ enum Command {
     /// Work with Makebook fonts (.gbf)
     #[command(subcommand)]
     Font(FontCommand),
-    /// Inspect book ROMs made by Makebook
+    /// Make and inspect book ROMs
     #[command(subcommand)]
     Book(BookCommand),
 }
 
 #[derive(Subcommand)]
 enum BookCommand {
+    /// Make a GBA book from a text file
+    Build(BuildArgs),
     /// Print the lines of a GBA book, with engine codes shown as {xx}
     Text { file: PathBuf },
+}
+
+#[derive(clap::Args)]
+struct BuildArgs {
+    /// Source text (UTF-8, or Windows-1252 if not valid UTF-8)
+    input: PathBuf,
+    /// Output ROM [default: the input with the extension .gba]
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Reader engine template (book.gba from Makebook 4.92b)
+    #[arg(long)]
+    template: PathBuf,
+    /// Font (.gbf)
+    #[arg(long)]
+    font: PathBuf,
+    /// Title shown by the reader [default: the input's file name]
+    #[arg(long)]
+    title: Option<String>,
+    /// Author line shown by the reader
+    #[arg(long, default_value = "by Author")]
+    author: String,
+    /// Cartridge header title, up to 18 characters [default: "BR" and the
+    /// title's first 10 letters, digits or spaces, in capitals]
+    #[arg(long)]
+    cart_title: Option<String>,
+    /// Name written to the user name field
+    #[arg(long, default_value = "")]
+    user_name: String,
+    /// Newlines that end a paragraph (1 or 2)
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
+    newlines: u8,
+    /// Don't pad the ROM to a power-of-two size
+    #[arg(long)]
+    no_pad: bool,
 }
 
 #[derive(Subcommand)]
@@ -71,6 +107,40 @@ fn main() -> Result<()> {
         Command::Font(FontCommand::Convert { input, output }) => {
             let f = load(&input)?;
             std::fs::write(&output, f.to_bytes()?).with_context(|| format!("writing {}", output.display()))?;
+        }
+        Command::Book(BookCommand::Build(a)) => {
+            let template = std::fs::read(&a.template).with_context(|| format!("reading {}", a.template.display()))?;
+            let font = load(&a.font)?;
+            let raw = std::fs::read(&a.input).with_context(|| format!("reading {}", a.input.display()))?;
+            let source = makebook::codepage::decode_source(&raw);
+            let stem = a.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let title = a.title.unwrap_or(stem);
+            let cart_title = a.cart_title.unwrap_or_else(|| {
+                let short: String = title
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                    .take(10)
+                    .collect();
+                format!("BR{}", short.to_ascii_uppercase())
+            });
+            anyhow::ensure!(cart_title.is_ascii() && cart_title.len() <= 18, "the cartridge title must be at most 18 ASCII characters");
+            let opts = makebook::gba::build::Options {
+                cart_title,
+                title,
+                author: a.author,
+                user_name: a.user_name,
+                newlines_per_paragraph: usize::from(a.newlines),
+                pad_to_power_of_two: !a.no_pad,
+                base_dir: a.input.parent().map(PathBuf::from).unwrap_or_default(),
+                ..Default::default()
+            };
+            let built = makebook::gba::build::build(&template, &font, &source, &opts)?;
+            for w in &built.warnings {
+                eprintln!("warning: {w}");
+            }
+            let output = a.output.unwrap_or_else(|| a.input.with_extension("gba"));
+            std::fs::write(&output, &built.rom).with_context(|| format!("writing {}", output.display()))?;
+            println!("{}: {} lines, {} bytes", output.display(), built.lines.len(), built.rom.len());
         }
         Command::Book(BookCommand::Text { file }) => {
             let rom = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;

@@ -116,13 +116,15 @@ fn recompression_matches_makebook() {
         total.0 += same;
         total.1 += n;
         if same != n {
-            failures.push(format!("{}: {same}/{n}", path.file_name().unwrap().to_string_lossy()));
+            failures.push(format!("{}: {same}/{n}", path.display()));
         }
     }
     eprintln!("recompressed {}/{} blocks identically", total.0, total.1);
     // Makebook 4.92b's match finder is faulty on very repetitive text (see
     // docs/formats.md). Besides blocks that don't decode at all, it makes
-    // valid but different choices in one block of the KJV Bible book.
-    failures.retain(|f| f != "kjvBible.gba: 1120/1121");
+    // valid but different choices in one block of the KJV Bible book, and
+    // in the picture tests that Makebook broke this way (they decode, but
+    // to the wrong text).
+    failures.retain(|f| !f.ends_with("kjvBible.gba: 1120/1121") && !f.contains("/NOT working/"));
     assert!(failures.is_empty(), "blocks that differ:\n{}", failures.join("\n"));
 }

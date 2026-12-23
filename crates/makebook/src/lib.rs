@@ -4,6 +4,7 @@
 //! This is an independent reimplementation. File formats are documented
 //! in `docs/formats.md`.
 
+pub mod codepage;
 pub mod font;
 pub mod gba;
 

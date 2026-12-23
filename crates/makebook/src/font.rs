@@ -64,6 +64,13 @@ impl Glyph {
         Glyph { width: b[0] & !COMBINING_FLAG, combining: b[0] & COMBINING_FLAG != 0, rows }
     }
 
+    /// The glyph's 33-byte record, as stored in v1 fonts and GBA books.
+    pub fn record(&self) -> [u8; GLYPH_LEN] {
+        let mut out = [0u8; GLYPH_LEN];
+        self.to_v1(&mut out);
+        out
+    }
+
     fn to_v1(self, out: &mut [u8]) {
         out[0] = (self.width & !COMBINING_FLAG) | if self.combining { COMBINING_FLAG } else { 0 };
         for (r, pair) in self.rows.iter().zip(out[1..].chunks_exact_mut(2)) {

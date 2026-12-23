@@ -14,11 +14,17 @@ Early work. What works today:
 
 - Reading and writing Makebook fonts (`.gbf`): 4.x (v1) fonts round-trip
   byte for byte, 2.x Western (v0) fonts load and convert to v1.
+- Building GBA books from text, with the reader engine template from your
+  own copy of Makebook 4.92b: markup (volumes, index, links and targets,
+  JPEG and BMP pictures), Makebook's layout and its text compression. Books
+  rebuild byte for byte the same as Makebook's, apart from the registration
+  fields.
+
+Not yet: songs, GB books, and right-to-left and CJK text.
 
 Planned:
 
-1. Code page tables, markup parsing, and building GB and GBA books from a
-   reader engine template you supply from your own copy of Makebook.
+1. GB books, songs, and the remaining text features.
 2. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
 3. New, freely licensed GB and GBA reader engines, so no original files are
@@ -27,6 +33,9 @@ Planned:
 ## Usage
 
 ```sh
+cargo run --release -- book build mybook.txt --template book.gba --font Font_12.gbf \
+    --title "My Book" --author "by Me"
+cargo run -- book text mybook.gba
 cargo run -- font info Font_12.gbf
 cargo run -- font show Font_12.gbf "Hello"
 cargo run -- font convert old.gbf new.gbf
@@ -38,6 +47,11 @@ Some tests compare output with files from the original Makebook 4.92b
 distribution. They are not in this repository. Extract the distribution to
 `reference/makebook-4.92b/` (or set `MAKEBOOK_REFERENCE` to a folder that
 contains it) and run `cargo test`. The tests skip when the files are missing.
+
+`cargo test --release` also runs slower tests over every book under
+`reference/`: it recompresses every text block, and it rebuilds each book
+that has its `.txt` source next to it and compares the result byte for
+byte.
 
 ## Formats
 

@@ -1,0 +1,852 @@
+//! Build a GBA book from source text, the way Makebook 4.92 does.
+//!
+//! The reader engine is not part of this crate: [`build`] takes the
+//! template ROM (`book.gba` from a Makebook 4.92b installation) and appends
+//! the book data to it. See `docs/formats.md` for every rule used here.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use super::compress::compress;
+use super::{ROM_BASE, TABLE};
+use crate::font::{Font, Glyph};
+
+use crate::Error;
+
+/// Where line wrapping stops: a word fits if the line then ends at x ≤ 238.
+const WRAP_LIMIT: u32 = 238;
+/// Makebook's word reader cuts words at this width (see `Layout::cut`).
+const CUT_LIMIT: u32 = 239;
+/// ... adding a hyphen from this width on. Only known to be in 229..=233;
+/// 230 keeps the distance below `CUT_LIMIT` of Makebook 2.3b's GB values
+/// (159 and 150).
+const HYPHEN_FROM: u32 = 230;
+/// How far past the wrap limit a wrapped line's trailing space may reach
+/// and still be kept. (Being confirmed against sample books.)
+const SPACE_SLACK: u32 = 0;
+/// Largest decompressed size of a text block.
+const BLOCK_LIMIT: usize = 4096;
+/// Lines per entry of the line lookup table.
+const LOOKUP_STEP: usize = 16;
+/// Screen width, for centring pictures.
+const SCREEN_WIDTH: u32 = 240;
+/// File offset where the book data starts in the 4.92b template.
+const TEMPLATE_LEN: usize = 0x1FC0E;
+
+/// Settings for a book. Defaults match Makebook's.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Cartridge header title (up to 12 ASCII characters).
+    pub cart_title: String,
+    /// Title shown by the reader (length-prefixed, up to 255 bytes).
+    pub title: String,
+    /// Author line shown by the reader.
+    pub author: String,
+    /// Name written to the user name field (Makebook writes the Windows or
+    /// registered user name). Empty by default.
+    pub user_name: String,
+    /// Paragraph indent in pixels (`01 xx` at the start of a paragraph).
+    pub indent: u8,
+    /// Newlines that end a paragraph (Makebook: 2 by default, or 1). Fewer
+    /// newlines are spaces; each newline beyond this adds a blank line.
+    pub newlines_per_paragraph: usize,
+    /// Pad the ROM with zeros to a power of two ("fix size").
+    pub pad_to_power_of_two: bool,
+    /// Folder that picture paths in the text are relative to.
+    pub base_dir: PathBuf,
+    /// Bytes written after the volume table's −1. Makebook 4.92b reuses
+    /// the table's buffer from one book to the next in a session, so its
+    /// books can carry entries left over from earlier books there; the
+    /// engine never reads them. Only for reproducing such books in tests.
+    #[doc(hidden)]
+    pub volume_table_tail: Vec<u8>,
+    /// The same for the `~c` line table (+0x48).
+    #[doc(hidden)]
+    pub heading_table_tail: Vec<u8>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            cart_title: String::new(),
+            title: String::new(),
+            author: "by Author".into(),
+            user_name: String::new(),
+            indent: 13,
+            newlines_per_paragraph: 2,
+            pad_to_power_of_two: true,
+            base_dir: PathBuf::from("."),
+            volume_table_tail: Vec::new(),
+            heading_table_tail: Vec::new(),
+        }
+    }
+}
+
+/// One element of a paragraph after markup parsing.
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    Char(char),
+    Space,
+    LinkStart(String),
+    LinkEnd,
+    /// `~t{name}`.
+    Target(String),
+    Volume,
+    Index,
+    NoIndent,
+    Picture(String),
+    /// A marker inside a paragraph: ends the line as a paragraph end
+    /// would, if it has text, and the rest of the paragraph starts a new,
+    /// unindented line (which is kept even if empty).
+    Break,
+}
+
+/// What a `~v` after the start of a paragraph becomes: not a volume but a
+/// character drawn with the space's bitmap, numbered like other non-ASCII
+/// glyphs. (Makebook 4.92b does this; which code point it uses internally
+/// is unknown and doesn't matter.)
+const STRAY_VOLUME: char = '\u{F8FF}';
+
+/// The font character a layout character is drawn with.
+fn drawn_as(c: char) -> char {
+    if c == STRAY_VOLUME { ' ' } else { c }
+}
+
+struct Paragraph {
+    items: Vec<Item>,
+    /// Blank lines after the paragraph (newlines beyond two).
+    blank_after: usize,
+    /// Ended by newlines rather than by the end of the file.
+    terminated: bool,
+}
+
+/// Split source text into paragraphs and parse markup.
+fn parse(text: &str, newlines_per_paragraph: usize) -> Vec<Paragraph> {
+    let text = text.replace("\r\n", "\n");
+    let npp = newlines_per_paragraph.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let mut paras = Vec::new();
+    let mut items = Vec::new();
+    let mut i = 0;
+    let braced = |i: usize| -> Option<(String, usize)> {
+        if chars.get(i) != Some(&'{') {
+            return None;
+        }
+        let end = chars[i + 1..].iter().position(|&c| c == '}')? + i + 1;
+        Some((chars[i + 1..end].iter().collect::<String>().trim().to_owned(), end + 1))
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            let run = chars[i..].iter().take_while(|&&c| c == '\n').count();
+            i += run;
+            if run < npp {
+                if items.last() != Some(&Item::Space) {
+                    items.push(Item::Space);
+                }
+            } else {
+                paras.push(Paragraph { items: std::mem::take(&mut items), blank_after: run - npp, terminated: true });
+            }
+            continue;
+        }
+        if c == '~' {
+            let next = chars.get(i + 1).copied();
+            let tag = match next.map(|c| c.to_ascii_lowercase()) {
+                Some('v') => Some((Item::Volume, i + 2)),
+                Some('i') => Some((Item::Index, i + 2)),
+                Some('c') => Some((Item::NoIndent, i + 2)),
+                Some('t') => braced(i + 2).map(|(n, e)| (Item::Target(n), e)),
+                Some('g') => braced(i + 2).map(|(n, e)| (Item::LinkStart(n), e)),
+                Some('b') => braced(i + 2).map(|(n, e)| (Item::Picture(n), e)),
+                Some('/') if chars.get(i + 2).is_some_and(|c| c.eq_ignore_ascii_case(&'g')) => {
+                    Some((Item::LinkEnd, i + 3))
+                }
+                _ => None,
+            };
+            if let Some((item, end)) = tag {
+                // `~v`, `~i` and `~c` are markers at the start of a
+                // paragraph. Inside one they end the line first, except
+                // that in the middle of a source line `~v` is only a blank
+                // character.
+                let marker = matches!(item, Item::Volume | Item::Index | Item::NoIndent);
+                if marker && !items.is_empty() {
+                    let line_start = i > 0 && chars[i - 1] == '\n';
+                    if item == Item::Volume && !line_start {
+                        items.push(Item::Char(STRAY_VOLUME));
+                    } else {
+                        items.push(Item::Break);
+                        items.push(item);
+                    }
+                } else {
+                    items.push(item);
+                }
+                i = end;
+                continue;
+            }
+        }
+        // Runs of spaces count as one.
+        if c != ' ' {
+            items.push(Item::Char(c));
+        } else if items.last() != Some(&Item::Space) {
+            items.push(Item::Space);
+        }
+        i += 1;
+    }
+    if !items.is_empty() {
+        paras.push(Paragraph { items, blank_after: 0, terminated: false });
+    }
+    paras
+}
+
+/// A picture prepared for the book.
+struct Picture {
+    width: u32,
+    height: u32,
+    record: Vec<u8>,
+}
+
+fn load_picture(path: &std::path::Path) -> Result<Picture, Error> {
+    let data = std::fs::read(path).map_err(|e| Error::Format(format!("can't read picture {}: {e}", path.display())))?;
+    if data.starts_with(&[0xFF, 0xD8]) {
+        let (width, height) = jpeg_size(&data)
+            .ok_or_else(|| Error::Format(format!("can't find the size of JPEG {}", path.display())))?;
+        let mut record = vec![2, width as u8, height as u8];
+        record.extend_from_slice(&data);
+        Ok(Picture { width, height, record })
+    } else if data.starts_with(b"BM") {
+        let (width, height, rgb) = decode_bmp(&data)
+            .ok_or_else(|| Error::Unsupported(format!("BMP format of {}", path.display())))?;
+        if width > 255 || height > 255 {
+            return Err(Error::Format(format!("picture {} is larger than 255×255", path.display())));
+        }
+        let mut record = vec![1, width as u8, height as u8];
+        for (r, g, b) in rgb {
+            // BGR555, truncating each channel to 5 bits.
+            let px = u16::from(b >> 3) << 10 | u16::from(g >> 3) << 5 | u16::from(r >> 3);
+            record.extend(px.to_le_bytes());
+        }
+        Ok(Picture { width, height, record })
+    } else {
+        Err(Error::Unsupported(format!("picture format of {} (JPEG and BMP only)", path.display())))
+    }
+}
+
+/// Decode an uncompressed BMP (1, 4, 8 or 24 bits per pixel) to RGB
+/// pixels, top row first.
+fn decode_bmp(d: &[u8]) -> Option<(u32, u32, Vec<(u8, u8, u8)>)> {
+    let u16_at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let data_at = u32_at(10)? as usize;
+    let header_len = u32_at(14)? as usize;
+    let width = i32::from_le_bytes(d.get(18..22)?.try_into().ok()?);
+    let height = i32::from_le_bytes(d.get(22..26)?.try_into().ok()?);
+    let bpp = u16_at(28)?;
+    if u32_at(30)? != 0 || width <= 0 || height == 0 {
+        return None; // compressed or invalid
+    }
+    let (w, h) = (width as usize, height.unsigned_abs() as usize);
+    let palette: Vec<(u8, u8, u8)> = if bpp <= 8 {
+        let n = match u32_at(46)? { 0 => 1usize << bpp, n => n as usize };
+        (0..n)
+            .map(|i| {
+                let o = 14 + header_len + 4 * i;
+                Some((*d.get(o + 2)?, *d.get(o + 1)?, *d.get(o)?))
+            })
+            .collect::<Option<_>>()?
+    } else {
+        Vec::new()
+    };
+    let row_len = (w * usize::from(bpp)).div_ceil(32) * 4;
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let src_row = if height > 0 { h - 1 - y } else { y };
+        let row = d.get(data_at + src_row * row_len..data_at + (src_row + 1) * row_len)?;
+        for x in 0..w {
+            let px = match bpp {
+                24 => (row[3 * x + 2], row[3 * x + 1], row[3 * x]),
+                8 => *palette.get(usize::from(row[x]))?,
+                4 => *palette.get(usize::from(row[x / 2] >> (4 * (1 - x % 2)) & 0xF))?,
+                1 => *palette.get(usize::from(row[x / 8] >> (7 - x % 8) & 1))?,
+                _ => return None,
+            };
+            out.push(px);
+        }
+    }
+    Some((w as u32, h as u32, out))
+}
+
+fn jpeg_size(d: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    while i + 9 < d.len() {
+        if d[i] != 0xFF {
+            return None;
+        }
+        let marker = d[i + 1];
+        let len = usize::from(u16::from_be_bytes([d[i + 2], d[i + 3]]));
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            let h = u32::from(u16::from_be_bytes([d[i + 5], d[i + 6]]));
+            let w = u32::from(u16::from_be_bytes([d[i + 7], d[i + 8]]));
+            return Some((w, h));
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// Assigns `80 nn` glyph numbers in order of first appearance.
+#[derive(Default)]
+struct Glyphs {
+    extra: Vec<char>,
+    index: HashMap<char, u8>,
+}
+
+impl Glyphs {
+    fn encode(&mut self, c: char, out: &mut Vec<u8>) -> Result<(), Error> {
+        if (' '..='\u{7F}').contains(&c) {
+            out.push(c as u8);
+            return Ok(());
+        }
+        let n = match self.index.get(&c) {
+            Some(&n) => n,
+            None => {
+                let n = u8::try_from(self.extra.len())
+                    .map_err(|_| Error::Unsupported("more than 256 non-ASCII characters".into()))?;
+                self.extra.push(c);
+                self.index.insert(c, n);
+                n
+            }
+        };
+        out.extend([0x80, n]);
+        Ok(())
+    }
+}
+
+/// Lays paragraphs out into engine lines.
+struct Layout<'a> {
+    font: &'a Font,
+    indent: u8,
+    glyphs: Glyphs,
+    lines: Vec<Vec<u8>>,
+    /// Link start code to repeat at the start of a continuation line.
+    open_link: Option<Vec<u8>>,
+    link_ids: HashMap<String, u32>,
+    link_names: Vec<String>,
+    targets: HashMap<String, u32>,
+    /// Line of every `~c` in text order (+0x48).
+    headings: Vec<u32>,
+    volumes: Vec<u32>,
+    index_line: Option<u32>,
+    pictures: Vec<(String, Picture)>,
+    base_dir: PathBuf,
+}
+
+/// A word: zero-width codes and characters up to the next space.
+#[derive(Default)]
+struct Word {
+    items: Vec<Item>,
+    width: u32,
+}
+
+impl Layout<'_> {
+    fn width(&self, c: char) -> u32 {
+        let g: Glyph = self.font.glyph(drawn_as(c)).copied().unwrap_or_default();
+        u32::from(g.width)
+    }
+
+    fn link_id(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.link_ids.get(name) {
+            return id;
+        }
+        let id = self.link_names.len() as u32;
+        self.link_names.push(name.to_owned());
+        self.link_ids.insert(name.to_owned(), id);
+        id
+    }
+
+    fn current_line(&self) -> u32 {
+        self.lines.len().saturating_sub(1) as u32
+    }
+
+    /// Emit a zero-width item into `line`, recording markers at `line_no`.
+    fn emit_code(&mut self, item: &Item, line: &mut Vec<u8>, line_no: u32) {
+        match item {
+            Item::LinkStart(name) => {
+                let id = self.link_id(name);
+                let mut code = vec![0x04, 0x01];
+                code.extend(id.to_be_bytes());
+                line.extend(&code);
+                self.open_link = Some(code);
+            }
+            Item::LinkEnd => {
+                line.extend([0x04, 0x00]);
+                self.open_link = None;
+            }
+            Item::Target(name) => {
+                self.targets.entry(name.clone()).or_insert(line_no);
+            }
+            Item::NoIndent => self.headings.push(line_no),
+            Item::Volume => self.volumes.push(line_no),
+            Item::Index => {
+                self.index_line.get_or_insert(line_no);
+            }
+            _ => {}
+        }
+    }
+
+    fn paragraph(&mut self, para: &Paragraph) -> Result<(), Error> {
+        // Split into segments at pictures; each segment is wrapped text.
+        // A picture ends the line before it only if that line has content;
+        // spaces alone make no line. After a picture or a break, a paragraph
+        // that ends in newlines still ends its (possibly empty) last line,
+        // but one ended by the end of the file doesn't.
+        let has_content = |seg: &[Item]| seg.iter().any(|i| !matches!(i, Item::Space));
+        let mut segment: Vec<Item> = Vec::new();
+        let mut first = true;
+        for item in &para.items {
+            if let Item::Picture(path) = item {
+                if has_content(&segment) {
+                    self.text(&segment, first, false)?;
+                }
+                segment.clear();
+                self.picture(path)?;
+                first = false;
+            } else if let Item::Break = item {
+                // A line without text isn't ended; its codes carry over.
+                if segment.iter().any(|i| matches!(i, Item::Char(_))) {
+                    self.text(&std::mem::take(&mut segment), first, true)?;
+                    first = false;
+                } else {
+                    segment.retain(|i| !matches!(i, Item::Space));
+                }
+            } else {
+                segment.push(item.clone());
+            }
+        }
+        if has_content(&segment) || (!first && para.terminated) {
+            self.text(&segment, first, true)?;
+        }
+        for _ in 0..para.blank_after {
+            self.lines.push(vec![0x01, self.indent]);
+        }
+        Ok(())
+    }
+
+    fn picture(&mut self, path: &str) -> Result<(), Error> {
+        let pic = load_picture(&self.base_dir.join(path))?;
+        let n = self.pictures.len() as u16;
+        let strips = pic.height.div_ceil(u32::from(self.font.height));
+        let x = (SCREEN_WIDTH.saturating_sub(pic.width) / 2) as u8;
+        for s in 0..strips {
+            let mut line = vec![0x01, x, 0x03];
+            line.extend(n.to_le_bytes());
+            line.push(s as u8);
+            self.lines.push(line);
+        }
+        self.pictures.push((path.to_owned(), pic));
+        Ok(())
+    }
+
+    /// Cut a word as Makebook's word reader does (`GetWord` in Makebook
+    /// 2.3b, with the GBA's limits): a character is taken while the width
+    /// so far, counting it, plus its width again is under `CUT_LIMIT`; from
+    /// `HYPHEN_FROM` on, the character is taken and, if another follows, a
+    /// hyphen too, whose width is not counted (the next character's width is
+    /// counted in its place). `followed_by_space`: the reader's terminator is
+    /// a space, whose width it subtracts at the end.
+    fn cut(&self, word: Word, followed_by_space: bool) -> Vec<Word> {
+        let n_chars = word.items.iter().filter(|i| matches!(i, Item::Char(_))).count();
+        if word.width + 2 * 8 < CUT_LIMIT || n_chars == 0 {
+            return vec![word]; // well short of the limit (no glyph is wider than 8)
+        }
+        let char_width = |i: &Item| match i { Item::Char(c) => Some(self.width(*c)), _ => None };
+        let end_width = if followed_by_space { self.width(' ') } else { 0 };
+        let items = word.items;
+        let next_char = |from: usize| items[from..].iter().position(|i| char_width(i).is_some()).map(|p| p + from);
+        let mut pieces = Vec::new();
+        let mut piece = Word::default();
+        // `pending`: index of the character being considered.
+        let mut pending = next_char(0);
+        // Codes before the first character go with the first piece.
+        let mut copied = 0;
+        while let Some(start) = pending {
+            piece.items.extend(items[copied..start].iter().cloned());
+            copied = start;
+            let mut s = char_width(&items[start]).unwrap();
+            let mut cur = Some(start);
+            while let Some(c) = cur {
+                let w = char_width(&items[c]).unwrap();
+                if s + w >= CUT_LIMIT {
+                    break;
+                }
+                // Take the character and any codes up to the next one.
+                let next = next_char(c + 1);
+                let upto = next.unwrap_or(items.len());
+                piece.items.extend(items[copied..upto].iter().cloned());
+                copied = upto;
+                let next_w = next.map_or(end_width, |n| char_width(&items[n]).unwrap());
+                if s >= HYPHEN_FROM {
+                    if next.is_some() {
+                        piece.items.insert(piece.items.len() - (upto - c - 1), Item::Char('-'));
+                        s += next_w;
+                    }
+                } else {
+                    s += next_w;
+                }
+                cur = next;
+            }
+            let terminator = cur.map_or(end_width, |c| char_width(&items[c]).unwrap());
+            piece.width = s.saturating_sub(terminator);
+            pieces.push(std::mem::take(&mut piece));
+            pending = cur;
+        }
+        if let Some(last) = pieces.last_mut() {
+            last.items.extend(items[copied..].iter().cloned());
+        }
+        pieces
+    }
+
+    /// Lay out one run of text. `starts_paragraph`: indent rules apply;
+    /// `ends_paragraph`: add the paragraph's closing space.
+    fn text(&mut self, items: &[Item], starts_paragraph: bool, ends_paragraph: bool) -> Result<(), Error> {
+        let no_indent = matches!(items.first(), Some(Item::Volume | Item::Index | Item::NoIndent));
+        let indented = starts_paragraph && !no_indent && self.indent > 0;
+
+        // Words with their trailing-space flags. Spaces before the first
+        // character are dropped.
+        let mut words: Vec<(Word, bool)> = Vec::new();
+        let mut w = Word::default();
+        let mut seen_char = false;
+        for item in items {
+            match item {
+                Item::Space if !seen_char => {}
+                Item::Space => {
+                    words.push((std::mem::take(&mut w), true));
+                }
+                Item::Char(c) => {
+                    seen_char = true;
+                    w.width += self.width(*c);
+                    w.items.push(item.clone());
+                }
+                _ => w.items.push(item.clone()),
+            }
+        }
+        let trailing = std::mem::take(&mut w);
+        if !trailing.items.is_empty() {
+            words.push((trailing, false));
+        }
+        if ends_paragraph && seen_char {
+            // The closing space goes after the last character, before any
+            // trailing codes such as a link end (`[>] 04 00`).
+            let (mut last, space) = words.pop().expect("seen_char implies a word");
+            let has_chars = last.items.iter().any(|i| matches!(i, Item::Char(_)));
+            if has_chars {
+                let split = last.items.iter().rposition(|i| matches!(i, Item::Char(_))).unwrap() + 1;
+                let codes = last.items.split_off(split);
+                words.push((last, true));
+                if !codes.is_empty() {
+                    words.push((Word { items: codes, width: 0 }, false));
+                }
+            } else {
+                // Only codes after a space: the space is already there.
+                words.push((last, space));
+            }
+        }
+
+        // Cut words that are too wide into pieces, each laid out as a word.
+        let words: Vec<(Word, bool)> = words
+            .into_iter()
+            .flat_map(|(word, space_after)| {
+                let pieces = self.cut(word, space_after);
+                let n = pieces.len();
+                pieces.into_iter().enumerate().map(move |(i, p)| (p, i + 1 < n || space_after))
+            })
+            .collect();
+
+        let space = self.width(' ');
+        let mut line: Vec<u8> = if indented { vec![0x01, self.indent] } else { Vec::new() };
+        let mut x = if indented { u32::from(self.indent) } else { 0 };
+        let mut first_line = true;
+        let mut pending_space = false;
+        self.lines.push(Vec::new()); // placeholder for the line being built
+        for (word, space_after) in words {
+            let has_chars = word.width > 0 || word.items.iter().any(|i| matches!(i, Item::Char(_)));
+            let limit = WRAP_LIMIT + u32::from(first_line && indented);
+            let extra = if pending_space { space } else { 0 };
+            // Wrap if the word doesn't fit, unless the line is still empty
+            // (x = 0). An indented line counts as started.
+            if x > 0 && has_chars && x + extra + word.width > limit {
+                if pending_space && x + space <= limit + SPACE_SLACK {
+                    line.push(b' ');
+                }
+                *self.lines.last_mut().unwrap() = std::mem::take(&mut line);
+                self.lines.push(Vec::new());
+                x = 0;
+                first_line = false;
+                if let Some(code) = &self.open_link {
+                    line.extend(code);
+                }
+            } else if pending_space && (has_chars || x + space <= limit + SPACE_SLACK) {
+                // A space before codes only (such as a link end) is kept
+                // only if it fits.
+                line.push(b' ');
+                x += space;
+            }
+            let line_no = self.current_line();
+            for item in &word.items {
+                match item {
+                    Item::Char(c) => self.glyphs.encode(*c, &mut line)?,
+                    other => self.emit_code(other, &mut line, line_no),
+                }
+            }
+            // Makebook's idea of the width, which leaves out a hyphen added
+            // by `cut`.
+            x += word.width;
+            pending_space = space_after;
+        }
+        // A trailing space is kept only if it fits, like a word.
+        if pending_space && x + space <= WRAP_LIMIT + u32::from(first_line && indented) + SPACE_SLACK {
+            line.push(b' ');
+        }
+        *self.lines.last_mut().unwrap() = line;
+        Ok(())
+    }
+}
+
+/// Little-endian u32 writer for the configuration table.
+fn put(rom: &mut [u8], field: usize, value: u32) {
+    rom[TABLE + field..TABLE + field + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn align4(v: &mut Vec<u8>, fill: u8) {
+    while v.len() % 4 != 0 {
+        v.push(fill);
+    }
+}
+
+/// A length-prefixed string in a cleared 256-byte area.
+fn pascal(rom: &mut [u8], at: usize, bytes: &[u8]) {
+    rom[at..at + 256].fill(0);
+    rom[at] = bytes.len() as u8;
+    rom[at + 1..at + 1 + bytes.len()].copy_from_slice(bytes);
+}
+
+/// The result of building: the ROM and the engine lines, for inspection.
+pub struct Built {
+    pub rom: Vec<u8>,
+    pub lines: Vec<Vec<u8>>,
+    /// Problems in the source that didn't stop the build, such as links to
+    /// targets that don't exist.
+    pub warnings: Vec<String>,
+    /// The characters numbered `80 00`, `80 01`, … in the book.
+    pub glyphs: Vec<char>,
+}
+
+/// Build a book ROM from source text.
+pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Result<Built, Error> {
+    if template.len() != TEMPLATE_LEN {
+        return Err(Error::Unsupported(format!(
+            "template is {} bytes; only the Makebook 4.92b book.gba ({TEMPLATE_LEN} bytes) is supported",
+            template.len()
+        )));
+    }
+    let mut layout = Layout {
+        font,
+        indent: opts.indent,
+        glyphs: Glyphs::default(),
+        lines: Vec::new(),
+        open_link: None,
+        link_ids: HashMap::new(),
+        link_names: Vec::new(),
+        targets: HashMap::new(),
+        headings: Vec::new(),
+        volumes: Vec::new(),
+        index_line: None,
+        pictures: Vec::new(),
+        base_dir: opts.base_dir.clone(),
+    };
+    for p in parse(source, opts.newlines_per_paragraph) {
+        layout.paragraph(&p)?;
+    }
+    let lines = layout.lines.clone();
+    // The title and author are encoded like text (`80 nn` for characters
+    // outside ASCII), numbering any new glyphs after the text's.
+    let mut label = |s: &str| -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        for c in s.chars() {
+            layout.glyphs.encode(c, &mut out)?;
+        }
+        if out.len() > 255 {
+            return Err(Error::Format(format!("{s:?} is longer than 255 bytes")));
+        }
+        Ok(out)
+    };
+    let title_bytes = label(&opts.title)?;
+    let author_bytes = label(&opts.author)?;
+
+    // Blocks: greedy up to BLOCK_LIMIT decompressed bytes.
+    let mut blocks: Vec<(usize, usize, Vec<u8>)> = Vec::new(); // (first, count, raw)
+    let mut raw = Vec::new();
+    let mut first = 0;
+    for (n, l) in lines.iter().enumerate() {
+        if !raw.is_empty() && raw.len() + 1 + l.len() > BLOCK_LIMIT {
+            blocks.push((first, n - first, std::mem::take(&mut raw)));
+            first = n;
+        }
+        raw.push(l.len() as u8);
+        raw.extend(l);
+    }
+    if !raw.is_empty() || lines.is_empty() {
+        blocks.push((first, lines.len() - first, raw));
+    }
+
+    let mut rom = template.to_vec();
+    align4(&mut rom, 0);
+    let addr = |rom: &Vec<u8>| ROM_BASE + rom.len() as u32;
+
+    // Line lookup table: a block at or before line 16·i.
+    { let a = addr(&rom); put(&mut rom, 0x3C, a); }
+    let mut b = 0;
+    for i in 0..lines.len().div_ceil(LOOKUP_STEP) {
+        // Makebook stays on a block that ends exactly at line 16·i (the
+        // engine walks forward from the block it is given).
+        while blocks[b].0 + blocks[b].1 < i * LOOKUP_STEP {
+            b += 1;
+        }
+        rom.extend((b as u32).to_le_bytes());
+    }
+
+    // Block records, then a sentinel record.
+    // A block that compression doesn't shrink is stored as it is (flags 0).
+    // (Which Makebook does on a tie is not known.)
+    let compressed: Vec<(Vec<u8>, bool)> = blocks
+        .iter()
+        .map(|(_, _, raw)| {
+            let packed = compress(raw);
+            if packed.len() < raw.len() { (packed, true) } else { (raw.clone(), false) }
+        })
+        .collect();
+    { let a = addr(&rom); put(&mut rom, 0x44, a); }
+    let mut offset = 0u32;
+    for ((first, count, _), (data, packed)) in blocks.iter().zip(&compressed) {
+        rom.extend((*first as u32).to_le_bytes());
+        rom.extend((*count as u16).to_le_bytes());
+        rom.extend(offset.to_le_bytes());
+        rom.extend((data.len() as u16).to_le_bytes());
+        rom.push(u8::from(*packed));
+        offset += data.len() as u32;
+    }
+    rom.extend([0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    align4(&mut rom, 0);
+
+    // `~c` lines and volume starts.
+    { let a = addr(&rom); put(&mut rom, 0x48, a); }
+    let mut warnings = Vec::new();
+    for name in &layout.link_names {
+        if !layout.targets.contains_key(name) {
+            warnings.push(format!("link to missing target {name:?}"));
+        }
+    }
+    for line in &layout.headings {
+        rom.extend(line.to_le_bytes());
+    }
+    rom.extend(u32::MAX.to_le_bytes());
+    rom.extend(&opts.heading_table_tail);
+    { let a = addr(&rom); put(&mut rom, 0x4C, a); }
+    for &v in &layout.volumes {
+        rom.extend(v.to_le_bytes());
+    }
+    rom.extend(u32::MAX.to_le_bytes());
+    rom.extend(&opts.volume_table_tail);
+
+    // Text.
+    { let a = addr(&rom); put(&mut rom, 0x34, a); }
+    for (data, _) in &compressed {
+        rom.extend(data);
+    }
+    align4(&mut rom, 0);
+
+    // Glyphs: ASCII 0x20–0x7F, then the extra characters.
+    { let a = addr(&rom); put(&mut rom, 0x28, a); }
+    for c in (0x20u8..=0x7F).map(char::from).chain(layout.glyphs.extra.iter().copied()) {
+        rom.extend(font.glyph(drawn_as(c)).copied().unwrap_or_default().record());
+    }
+    align4(&mut rom, 0);
+
+    // Pictures.
+    { let a = addr(&rom); put(&mut rom, 0x58, a); }
+    let mut pic_offset = 0u32;
+    for (_, p) in &layout.pictures {
+        rom.extend(pic_offset.to_le_bytes());
+        pic_offset += p.record.len() as u32;
+    }
+    { let a = addr(&rom); put(&mut rom, 0x5C, a); }
+    for (_, p) in &layout.pictures {
+        rom.extend(&p.record);
+    }
+    align4(&mut rom, 0);
+    put(&mut rom, 0x60, layout.pictures.len() as u32);
+
+    // Links: the target line of each link number (the first `~t` of that
+    // name), −1 if there is none.
+    { let a = addr(&rom); put(&mut rom, 0x64, a); }
+    for name in &layout.link_names {
+        rom.extend(layout.targets.get(name).copied().unwrap_or(u32::MAX).to_le_bytes());
+    }
+
+    // Songs (not supported yet) and the closing records.
+    { let a = addr(&rom); put(&mut rom, 0x7C, a); }
+    { let a = addr(&rom); put(&mut rom, 0x80, a); }
+    put(&mut rom, 0x84, 0);
+    put(&mut rom, 0x88, 0);
+    put(&mut rom, 0x8C, 0);
+    { let a = addr(&rom); put(&mut rom, 0x90, a); }
+    rom.extend([0xFF; 36]);
+
+    // Configuration.
+    put(&mut rom, 0x08, u32::from(font.height));
+    put(&mut rom, 0x0C, 0x15);
+    put(&mut rom, 0x38, lines.len() as u32);
+    // Unregistered values, as the unregistered Makebook writes them.
+    put(&mut rom, 0x6C, u32::MAX);
+    put(&mut rom, 0x70, 0x1234_5678);
+    put(&mut rom, 0x74, 0x1234_5678);
+    put(&mut rom, 0x78, 0x9ABC_DEF0);
+    let name = opts.user_name.as_bytes();
+    let name_at = TABLE + 0xA0;
+    rom[name_at..name_at + 0x20].fill(0);
+    rom[name_at..name_at + name.len().min(0x1F)].copy_from_slice(&name[..name.len().min(0x1F)]);
+    pascal(&mut rom, TABLE + 0x100, &title_bytes);
+    pascal(&mut rom, TABLE + 0x200, &author_bytes);
+
+    // Cartridge header: title, game code and maker code as one 18-byte
+    // space-padded field, then the checksum.
+    let mut title = [b' '; 18];
+    for (t, c) in title.iter_mut().zip(opts.cart_title.bytes()) {
+        *t = c;
+    }
+    rom[0xA0..0xB2].copy_from_slice(&title);
+    let sum = rom[0xA0..0xBD].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    rom[0xBD] = 0u8.wrapping_sub(sum).wrapping_sub(0x19);
+
+    if opts.pad_to_power_of_two {
+        rom.resize(rom.len().next_power_of_two(), 0);
+    }
+    Ok(Built { rom, lines, warnings, glyphs: layout.glyphs.extra })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_paragraphs_and_markup() {
+        let p = parse("~vA b\nc\n\n\n~g{x}D~/g~t{x}\n", 2);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].blank_after, 1);
+        assert_eq!(p[0].items[0], Item::Volume);
+        assert!(p[0].items.contains(&Item::Space));
+        assert_eq!(p[1].items[0], Item::LinkStart("x".into()));
+        assert_eq!(p[1].items[2], Item::LinkEnd);
+        assert_eq!(p[1].items[3], Item::Target("x".into()));
+    }
+}

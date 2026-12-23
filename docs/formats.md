@@ -61,7 +61,8 @@ with patches, followed by the book data, padded to a power-of-two size.
 
 Patched in the template:
 
-- `0xA0–0xAB`: game title (for example `BRFONTCHARS`); `0xBD` header checksum.
+- `0xA0–0xB1`: game title, 18 bytes padded with spaces (for example
+  `BRFONTCHARS`); `0xBD` header checksum, −(sum of `0xA0–0xBC`) − 0x19.
 - `0x10000` onward: a table of 32-bit fields that the engine reads through
   the base address `0x08010000`. Pointers are GBA ROM addresses
   (`0x08000000` + file offset).
@@ -77,30 +78,32 @@ them (meanings marked ? are guesses still to confirm):
 | Field | Template | Samples | Meaning |
 |---|---|---|---|
 | +0x04 | `4876` | varies | registration (see below) |
-| +0x08 | `0c` | `0c` | ? |
+| +0x08 | `0c` | `0c` | line height (12 for Font_12) |
 | +0x0C | `14` | `15` | ? |
 | +0x14 | `08010500` | same | status-bar font tiles |
 | +0x18 | `08012d00` | same | ? fixed table in template |
 | +0x20 | `0b` | `0b` | ? |
 | +0x24 | `08010300` | same | colour palettes |
-| +0x28 | in template | varies | pointer: start of glyph data? |
+| +0x28 | in template | varies | glyph table |
 | +0x2C | `08010100` | same | title |
 | +0x30 | `08010200` | same | author |
-| +0x34 | pointer | varies | pointer: line table? |
+| +0x34 | pointer | varies | text base (block data) |
 | +0x38 | `2ae` | `0b`, `1e` | line count; read by most display code |
-| +0x3C | pointer | varies | pointer: ? |
-| +0x40 | `10` | `10` | ? |
-| +0x44–0x4C | pointers | vary | pointers: ? |
+| +0x3C | pointer | varies | line lookup table |
+| +0x40 | `10` | `10` | lines per lookup entry |
+| +0x44 | pointer | varies | block records |
+| +0x48 | pointer | varies | `~c` lines |
+| +0x4C | pointer | varies | volume starts |
 | +0x50, +0x54 | `080100f0`, `3` | same | splash screen table and count? |
-| +0x58, +0x5C | 0 | vary | ? |
-| +0x60 | 0 | `0`, `1` | picture count (picTest has one picture) |
-| +0x64 | 0 | end of data | ? |
+| +0x58, +0x5C | 0 | vary | picture offsets and picture data |
+| +0x60 | 0 | `0`, `1` | picture count |
+| +0x64 | 0 | varies | link table |
 | +0x68 | `080149da` | same | ? fixed table in template |
 | +0x6C–0x78 | 0 | constants | registration (see below) |
-| +0x7C, +0x80 | 0 | vary | offset table and base: entry *i* is `base + table[i]`, −1 = none (index marks?) |
-| +0x84 | 0 | 0 | ? |
-| +0x88 | 0 | 0 | ? |
-| +0x90 | 0 | end of data | pointer to records starting with −1 or values (bookmarks/links?) |
+| +0x7C, +0x80 | 0 | vary | song offsets and song data |
+| +0x84 | 0 | 0 | song count |
+| +0x88, +0x8C | 0 | 0 | MIDI instruments and samples (books with songs) |
+| +0x90 | 0 | end of data | records filled with `FF` (bookmarks?) |
 | +0x94 | 0 | 0 | ? |
 | +0xA0 | 0 | `Administrator` | user name (string) |
 
@@ -123,9 +126,15 @@ records, in line order:
 | 10 | 2 | stored size of the data |
 | 12 | 1 | flags; bit 0 = compressed |
 
+The records end with a sentinel: `FF FF FF FF` and nine zero bytes. Makebook
+stores a block uncompressed (flags 0) when compressing it doesn't make it
+smaller, which happens only for very short blocks, such as a book's last.
+
 Field +0x3C points to a lookup table of one u32 per +0x40 (16) lines, giving
 the first block to search for a line. The engine then walks forward from
-that block.
+that block. Entry *i* is the block holding line 16·*i*, except that Makebook
+stays on the previous block when that block ends exactly at line 16·*i*.
+There are (lines + 15) ÷ 16 entries.
 
 A block's data (after decompression) is its lines one after another, each a
 length byte followed by that many bytes. In a line:
@@ -133,33 +142,63 @@ length byte followed by that many bytes. In a line:
 - bytes 0x20–0x7E are the characters themselves;
 - `80 nn` is glyph *nn* of the book's own glyph table (characters outside
   ASCII, such as the cp1252 apostrophe in `picTest`);
-- `01 xx ...` is a command: `01 0D` starts a paragraph or blank line,
-  `01 hh 03 pp pp ss` is strip *ss* of picture *pppp*, drawn *hh* pixels
-  tall (`28` = 40 in picTest, `48` = 72 in The Child Thief; a picture is
-  drawn as one strip per line). Other commands not decoded yet;
-- `04 01 nn nn nn nn` starts a link to target *nnnnnnnn* (big-endian) and
-  `04 00` ends it (markup `~g{name}` … `~/g`).
-
-`01 xx` moves the pen to x = *xx* pixels. Makebook uses it for the
-paragraph indent (`01 0D`, 13 px) and to centre pictures (`01 48` for a
-96 px picture: (240 − 96) ÷ 2 = 72).
+- `01 xx` moves the pen to x = *xx* pixels. Makebook uses it for the
+  paragraph indent (`01 0D`, 13 px) and to centre pictures (`01 48` for a
+  96 px wide picture: (240 − 96) ÷ 2 = 72);
+- `03 pp pp ss` draws strip *ss* of picture *pppp* (little-endian). A
+  picture takes one line per strip (height ÷ line height, rounded up), each
+  line `01 xx 03 pp pp ss`;
+- `04 01 nn nn nn nn` starts link *nnnnnnnn* (big-endian) and `04 00` ends
+  it (markup `~g{name}` … `~/g`). Links are numbered by name, in order of
+  first appearance.
 
 ### Layout (how Makebook 4.92 wraps text)
 
-Verified against about 39,600 lines of three books (default settings, 12 px
-font):
+Verified by rebuilding 27 books byte for byte (default settings, 12 px
+font); every other book in the corpus differs for a known reason (an edited
+source, a GB book, or the compressor bug below).
 
 - **Paragraphs.** In the source, a single newline is a space and two
-  newlines end a paragraph. Each newline beyond two adds a blank line,
-  stored as just the indent (`01 0D`). A paragraph's last line ends with a
-  space.
+  newlines end a paragraph (Makebook also has a one-newline option). Each
+  newline beyond that adds a blank line, stored as just the indent
+  (`01 0D`). Runs of spaces count as one, and spaces at the start of a
+  paragraph are dropped. A paragraph with no text makes no line.
+- **Closing space.** Every word is followed by a space, if it fits (see
+  below): so a paragraph's last line ends with a space, placed after the
+  last character but before codes such as a link end (`… [>] 04 00`). The
+  end of the file ends the last paragraph the same way.
 - **Indent.** A paragraph's first line starts with `01 0D` (x = 13), except
   when the paragraph starts with `~v`, `~i` or `~c`.
-- **Wrapping.** Greedy, word by word (a word ends at a space). A word stays
-  on the line if the line would end at x ≤ 238 after it, measuring each
-  glyph's full advance width; on a paragraph's indented first line the
-  limit is 239. A space that doesn't fit is dropped, so a wrapped line
-  ends either with a space or with the word that filled it.
+- **Wrapping.** Greedy, word by word. A word stays on the line if the line
+  would end at x ≤ 238 after it (the space before it included), measuring
+  each glyph's full advance width; on a paragraph's indented first line the
+  limit is 239. A line holding only the indent counts as started, so a
+  word too long for the rest of it leaves an indent-only line behind; at
+  x = 0 a word always stays. A space is kept only if the line still ends at
+  x ≤ the limit with it, so a wrapped line ends with a space or with the
+  word that filled it. Within a wrapped link, the link-start code is
+  repeated at the start of each continuation line.
+- **Long words.** Makebook's word reader (`GetWord`, as in the 2.3b source)
+  cuts a word while measuring it, whatever the line position: it takes a
+  character while (width so far, counting the character) + (the
+  character's width again) < 239. Once the width so far reaches 230 (only
+  known to be 229–233), it takes the character and, if another character
+  of the word follows, a hyphen, but counts the next character's width in
+  place of the hyphen's. The pieces are then laid out as separate words,
+  with their uncounted hyphen: Makebook believes a line ending `…import-`
+  ends 6 px before it really does, and keeps a space after it.
+- **Pictures** (`~b{file}`). A picture starts on a new line, ending the
+  line before it if that has text (spaces alone make no line). After a
+  picture, the rest of the paragraph starts a new, unindented line. If the
+  paragraph then ends with newlines, that last line is written even if
+  empty; at the end of the file, an empty last line is not written.
+- **`~v`, `~i`, `~c` inside a paragraph.** At the start of a paragraph they
+  are markers. Elsewhere they first end the line (as a paragraph end would,
+  with a closing space, if the line has text), and the rest of the
+  paragraph continues on a new, unindented line, where the marker then
+  applies (a volume or `~c` line is recorded there). The exception is `~v`
+  in the middle of a source line (`Finn~v`): it is not a volume, but a
+  character drawn with the space's bitmap, numbered as a glyph (`80 nn`).
 
 ### Text compression
 
@@ -208,8 +247,11 @@ matches that point at the wrong text, sometimes even before the start of the
 block. The engine decodes these faithfully, so the reader shows garbled text
 (and, for references before the block, whatever is in RAM there). Seen in 3
 of the 1,124 blocks of a KJV Bible book, all in very repetitive passages
-(census lists in Numbers). Our encoder must not reproduce this; our decoder
-reports it as an error.
+(census lists in Numbers), and in books of a few consecutive pictures,
+whose lines (`01 xx 03 pp pp ss`) are very repetitive: this is why the
+picture tests in "NOT working" fail (some don't even decode). Our encoder
+must not reproduce this; our decoder reports a match before the start of
+the block as an error.
 
 ### Glyphs
 
@@ -221,15 +263,25 @@ height (12 for Font_12).
 
 ### Links, volumes and pictures
 
-- +0x48: link targets, one u32 line number per target, ended by −1
-  (markup `~t{name}`).
+- +0x48: the line of every `~c`, in text order, ended by −1. (Probably the
+  reader's chapter list; it coincides with the link targets in books whose
+  chapter headings are `~cChapter 1~t{chap1}`.)
 - +0x4C: volume starts, u32 line numbers ended by −1 (markup `~v`; shown on
   the progress bar).
-- +0x58/+0x5C/+0x60: picture table and count. A JPEG picture record is
-  `02 ww hh` followed by the JPEG file unchanged (`~b{file.jpg}`).
+- +0x58/+0x5C/+0x60: picture offsets (u32, relative to +0x5C), picture
+  data and count. A JPEG record is `02 ww hh` followed by the JPEG file
+  unchanged; a BMP record is `01 ww hh` followed by the pixels as BGR555
+  (each channel's low 3 bits dropped), top row first.
+- +0x64: the link table: for each link number, the line of the first
+  `~t{name}` of that name, or −1 if there is none. No terminator; the table
+  ends where +0x7C begins.
 
-- +0x64: all link-target lines in ascending order (−1 terminated is not
-  used; the table ends where +0x7C begins).
+**Stale table tails.** Makebook reuses the buffers of the +0x48 and +0x4C
+tables from one book to the next while it runs, and writes them out whole.
+So after a table's own −1, a book can carry entries left over from books
+made earlier in the same session (for example `[0, −1, 8295, −1]`, where
+8295 is from a book built before). The engine stops at the first −1. We
+write no tail; the tests copy it from the original book.
 - +0x7C: song offset table, one u32 per song, relative to +0x80.
 - +0x80: song data. Each song is a standard MIDI file (`MThd` …) with a
   short prefix (one byte, `09` in the Harry Potter book; not decoded).
@@ -243,11 +295,12 @@ height (12 for Font_12).
 ### Order of the book data
 
 After the template, Makebook writes: line lookup table (+0x3C), block
-records (+0x44), link targets (+0x48), volume starts (+0x4C), text
-(+0x34), glyphs (+0x28), picture table (+0x58), picture data (+0x5C),
-sorted targets (+0x64), song offsets (+0x7C), songs (+0x80), MIDI
-instruments (+0x88) and samples (+0x8C), then the +0x90 records. Books made
-with the "fix size" option are padded with `FF` to a power of two.
+records (+0x44), `~c` lines (+0x48), volume starts (+0x4C), text (+0x34),
+glyphs (+0x28), picture table (+0x58), picture data (+0x5C), link table
+(+0x64), song offsets (+0x7C), songs (+0x80), MIDI instruments (+0x88) and
+samples (+0x8C), then the +0x90 records. Sections start on 4-byte
+boundaries, padded with zeros. Books made with the "fix size" option are
+padded with zeros to a power of two.
 
 ### Grouping and glyph numbering
 
@@ -257,8 +310,8 @@ with the "fix size" option are padded with `FF` to a power of two.
 - Non-ASCII characters are numbered (`80 nn`) in order of first appearance
   in the book.
 
-Not decoded yet: bitmap pictures, the song prefix, the +0x90 records,
-and why a few blocks are stored uncompressed.
+Not decoded yet: the song prefix and background music, the +0x90 records,
+and where (if anywhere) `~i` is recorded.
 
 ## GB book ROMs
 
@@ -267,5 +320,16 @@ titled `GB CLASSICS`; the 4.92b template is 128 KB with MBC1 + RAM.
 
 ## Markup
 
-Text can contain tags, for example `~b{picture.bmp}` to insert a picture.
-The full tag set is described in Makebook's help file; to be documented here.
+Tags in the source text (4.92b, GBA):
+
+| Tag | Meaning |
+|---|---|
+| `~v` | start of a volume (shown on the progress bar); no indent |
+| `~i` | index (table of contents); no indent |
+| `~c` | no indent; the line is listed in +0x48 |
+| `~t{name}` | link target |
+| `~g{name}` … `~/g` | link to the target `name` |
+| `~b{file}` | picture (JPEG or BMP, relative to the text file) |
+
+Older versions also used `~~` for a chapter. Placement inside a paragraph
+matters; see the layout rules above.

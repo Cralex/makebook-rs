@@ -2,6 +2,7 @@
 //!
 //! See `docs/formats.md` for the layout.
 
+pub mod build;
 pub mod compress;
 
 use crate::Error;
