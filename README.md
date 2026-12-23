@@ -16,15 +16,18 @@ Early work. What works today:
   byte for byte, 2.x Western (v0) fonts load and convert to v1.
 - Building GBA books from text, with the reader engine template from your
   own copy of Makebook 4.92b: markup (volumes, index, links and targets,
-  JPEG and BMP pictures), Makebook's layout and its text compression. Books
-  rebuild byte for byte the same as Makebook's, apart from the registration
-  fields.
+  JPEG and BMP pictures, songs), Makebook's layout and its text
+  compression. Books rebuild byte for byte the same as Makebook's, apart
+  from the registration fields.
+- Songs: MIDI files converted as Makebook converts them, for play links
+  (`~p`) and splash, cover and background music (`~ms`, `~mc`, `~mt`).
+  Books with songs also need `midiinst.dat` from your copy of Makebook.
 
-Not yet: songs, GB books, and right-to-left and CJK text.
+Not yet: GB books, and right-to-left and CJK text.
 
 Planned:
 
-1. GB books, songs, and the remaining text features.
+1. GB books and the remaining text features.
 2. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
 3. New, freely licensed GB and GBA reader engines, so no original files are

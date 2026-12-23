@@ -42,6 +42,10 @@ struct BuildArgs {
     /// Font (.gbf)
     #[arg(long)]
     font: PathBuf,
+    /// Instrument file for books with songs (midiinst.dat from Makebook
+    /// 4.92b) [default: midiinst.dat beside the template, if there]
+    #[arg(long)]
+    instruments: Option<PathBuf>,
     /// Title shown by the reader [default: the input's file name]
     #[arg(long)]
     title: Option<String>,
@@ -124,6 +128,10 @@ fn main() -> Result<()> {
                 format!("BR{}", short.to_ascii_uppercase())
             });
             anyhow::ensure!(cart_title.is_ascii() && cart_title.len() <= 18, "the cartridge title must be at most 18 ASCII characters");
+            let instruments = match &a.instruments {
+                Some(p) => Some(std::fs::read(p).with_context(|| format!("reading {}", p.display()))?),
+                None => a.template.parent().and_then(|d| std::fs::read(d.join("midiinst.dat")).ok()),
+            };
             let opts = makebook::gba::build::Options {
                 cart_title,
                 title,
@@ -132,6 +140,7 @@ fn main() -> Result<()> {
                 newlines_per_paragraph: usize::from(a.newlines),
                 pad_to_power_of_two: !a.no_pad,
                 base_dir: a.input.parent().map(PathBuf::from).unwrap_or_default(),
+                instruments,
                 ..Default::default()
             };
             let built = makebook::gba::build::build(&template, &font, &source, &opts)?;

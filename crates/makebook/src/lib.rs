@@ -7,6 +7,7 @@
 pub mod codepage;
 pub mod font;
 pub mod gba;
+pub mod midi;
 
 pub use font::{Font, Glyph};
 

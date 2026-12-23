@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use super::compress::compress;
 use super::{ROM_BASE, TABLE};
 use crate::font::{Font, Glyph};
+use crate::midi::{self, Song};
 
 use crate::Error;
 
@@ -32,6 +33,9 @@ const LOOKUP_STEP: usize = 16;
 const SCREEN_WIDTH: u32 = 240;
 /// File offset where the book data starts in the 4.92b template.
 const TEMPLATE_LEN: usize = 0x1FC0E;
+/// Length of the instrument table at the start of `midiinst.dat`; the
+/// samples follow (+0x8C).
+const INSTRUMENT_TABLE_LEN: usize = 0x2B8;
 
 /// Settings for a book. Defaults match Makebook's.
 #[derive(Clone, Debug)]
@@ -52,8 +56,11 @@ pub struct Options {
     pub newlines_per_paragraph: usize,
     /// Pad the ROM with zeros to a power of two ("fix size").
     pub pad_to_power_of_two: bool,
-    /// Folder that picture paths in the text are relative to.
+    /// Folder that picture and song paths in the text are relative to.
     pub base_dir: PathBuf,
+    /// Makebook's `midiinst.dat` (instrument table and samples), added to
+    /// books with songs.
+    pub instruments: Option<Vec<u8>>,
     /// Bytes written after the volume table's −1. Makebook 4.92b reuses
     /// the table's buffer from one book to the next in a session, so its
     /// books can carry entries left over from earlier books there; the
@@ -76,6 +83,7 @@ impl Default for Options {
             newlines_per_paragraph: 2,
             pad_to_power_of_two: true,
             base_dir: PathBuf::from("."),
+            instruments: None,
             volume_table_tail: Vec::new(),
             heading_table_tail: Vec::new(),
         }
@@ -88,7 +96,11 @@ enum Item {
     Char(char),
     Space,
     LinkStart(String),
+    /// `~p{song}`: a link that plays a song; ended like a link.
+    PlayStart(String),
     LinkEnd,
+    /// `~ms{song}`, `~mc{song}`, `~mt{song}` (`~mt{}` stops the music).
+    Music(MusicSlot, String),
     /// `~t{name}`.
     Target(String),
     Volume,
@@ -99,6 +111,15 @@ enum Item {
     /// would, if it has text, and the rest of the paragraph starts a new,
     /// unindented line (which is kept even if empty).
     Break,
+}
+
+/// Where a song set with `~m` plays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MusicSlot {
+    Splash,
+    Cover,
+    /// From the current line on.
+    Text,
 }
 
 /// What a `~v` after the start of a paragraph becomes: not a volume but a
@@ -158,7 +179,17 @@ fn parse(text: &str, newlines_per_paragraph: usize) -> Vec<Paragraph> {
                 Some('t') => braced(i + 2).map(|(n, e)| (Item::Target(n), e)),
                 Some('g') => braced(i + 2).map(|(n, e)| (Item::LinkStart(n), e)),
                 Some('b') => braced(i + 2).map(|(n, e)| (Item::Picture(n), e)),
-                Some('/') if chars.get(i + 2).is_some_and(|c| c.eq_ignore_ascii_case(&'g')) => {
+                Some('p') => braced(i + 2).map(|(n, e)| (Item::PlayStart(n), e)),
+                Some('m') => {
+                    let slot = match chars.get(i + 2).map(|c| c.to_ascii_lowercase()) {
+                        Some('s') => Some(MusicSlot::Splash),
+                        Some('c') => Some(MusicSlot::Cover),
+                        Some('t') => Some(MusicSlot::Text),
+                        _ => None,
+                    };
+                    slot.and_then(|slot| braced(i + 3).map(|(n, e)| (Item::Music(slot, n), e)))
+                }
+                Some('/') if chars.get(i + 2).is_some_and(|c| c.eq_ignore_ascii_case(&'g') || c.eq_ignore_ascii_case(&'p')) => {
                     Some((Item::LinkEnd, i + 3))
                 }
                 _ => None,
@@ -337,6 +368,13 @@ struct Layout<'a> {
     volumes: Vec<u32>,
     index_line: Option<u32>,
     pictures: Vec<(String, Picture)>,
+    /// Songs in order of first use, by name as written.
+    songs: Vec<(String, Song)>,
+    /// +0x90 records: splash and cover songs, then `(line, song or −1)`.
+    splash_song: Option<u32>,
+    cover_song: Option<u32>,
+    text_music: Vec<(u32, u32)>,
+    warnings: Vec<String>,
     base_dir: PathBuf,
 }
 
@@ -363,6 +401,30 @@ impl Layout<'_> {
         id
     }
 
+    /// The number of a song, converting it on first use. A song that can't
+    /// be read or converted is reported and its markup ignored, as Makebook
+    /// does ("Error in file …").
+    fn song_id(&mut self, name: &str) -> Option<u32> {
+        if let Some(i) = self.songs.iter().position(|(n, _)| n == name) {
+            return Some(i as u32);
+        }
+        let path = self.base_dir.join(name);
+        let song = std::fs::read(&path).map_err(Error::from).and_then(|d| midi::convert(&d));
+        match song {
+            Ok(song) => {
+                self.songs.push((name.to_owned(), song));
+                Some(self.songs.len() as u32 - 1)
+            }
+            Err(e) => {
+                let w = format!("song {name:?} left out: {e}");
+                if !self.warnings.contains(&w) {
+                    self.warnings.push(w);
+                }
+                None
+            }
+        }
+    }
+
     fn current_line(&self) -> u32 {
         self.lines.len().saturating_sub(1) as u32
     }
@@ -376,6 +438,24 @@ impl Layout<'_> {
                 code.extend(id.to_be_bytes());
                 line.extend(&code);
                 self.open_link = Some(code);
+            }
+            Item::PlayStart(name) => {
+                if let Some(id) = self.song_id(name) {
+                    let mut code = vec![0x04, 0x02];
+                    code.extend(id.to_be_bytes());
+                    line.extend(&code);
+                    self.open_link = Some(code);
+                }
+            }
+            Item::Music(slot, name) => {
+                let song = if name.is_empty() && *slot == MusicSlot::Text { Some(u32::MAX) } else { self.song_id(name) };
+                if let Some(song) = song {
+                    match slot {
+                        MusicSlot::Splash => self.splash_song = Some(song),
+                        MusicSlot::Cover => self.cover_song = Some(song),
+                        MusicSlot::Text => self.text_music.push((line_no, song)),
+                    }
+                }
             }
             Item::LinkEnd => {
                 line.extend([0x04, 0x00]);
@@ -662,6 +742,11 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
         volumes: Vec::new(),
         index_line: None,
         pictures: Vec::new(),
+        songs: Vec::new(),
+        splash_song: None,
+        cover_song: None,
+        text_music: Vec::new(),
+        warnings: Vec::new(),
         base_dir: opts.base_dir.clone(),
     };
     for p in parse(source, opts.newlines_per_paragraph) {
@@ -740,7 +825,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
 
     // `~c` lines and volume starts.
     { let a = addr(&rom); put(&mut rom, 0x48, a); }
-    let mut warnings = Vec::new();
+    let mut warnings = std::mem::take(&mut layout.warnings);
     for name in &layout.link_names {
         if !layout.targets.contains_key(name) {
             warnings.push(format!("link to missing target {name:?}"));
@@ -793,14 +878,48 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
         rom.extend(layout.targets.get(name).copied().unwrap_or(u32::MAX).to_le_bytes());
     }
 
-    // Songs (not supported yet) and the closing records.
+    // Songs: offsets (from +0x80), the songs, then the instruments.
     { let a = addr(&rom); put(&mut rom, 0x7C, a); }
+    let mut song_offset = 0u32;
+    for (_, s) in &layout.songs {
+        rom.extend(song_offset.to_le_bytes());
+        song_offset += 1 + s.midi.len() as u32;
+    }
     { let a = addr(&rom); put(&mut rom, 0x80, a); }
-    put(&mut rom, 0x84, 0);
-    put(&mut rom, 0x88, 0);
-    put(&mut rom, 0x8C, 0);
+    for (_, s) in &layout.songs {
+        rom.extend(s.record());
+    }
+    align4(&mut rom, 0);
+    put(&mut rom, 0x84, layout.songs.len() as u32);
+    if layout.songs.is_empty() {
+        put(&mut rom, 0x88, 0);
+        put(&mut rom, 0x8C, 0);
+    } else {
+        let inst = opts.instruments.as_deref().ok_or_else(|| {
+            Error::Format("the book has songs but no instrument file (Makebook's midiinst.dat) was given".into())
+        })?;
+        if inst.len() < INSTRUMENT_TABLE_LEN {
+            return Err(Error::Format("the instrument file is too short".into()));
+        }
+        let a = addr(&rom);
+        put(&mut rom, 0x88, a);
+        put(&mut rom, 0x8C, a + INSTRUMENT_TABLE_LEN as u32);
+        rom.extend(inst);
+        align4(&mut rom, 0);
+    }
+
+    // Music records: splash, cover, the `~mt` lines, and an end record.
     { let a = addr(&rom); put(&mut rom, 0x90, a); }
-    rom.extend([0xFF; 36]);
+    let record = |rom: &mut Vec<u8>, r: Option<(u32, u32)>| match r {
+        Some((line, song)) => [line, 0, song].iter().for_each(|v| rom.extend(v.to_le_bytes())),
+        None => rom.extend([0xFF; 12]),
+    };
+    record(&mut rom, layout.splash_song.map(|s| (0, s)));
+    record(&mut rom, layout.cover_song.map(|s| (0, s)));
+    for &r in &layout.text_music {
+        record(&mut rom, Some(r));
+    }
+    record(&mut rom, None);
 
     // Configuration.
     put(&mut rom, 0x08, u32::from(font.height));

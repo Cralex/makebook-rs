@@ -103,7 +103,7 @@ them (meanings marked ? are guesses still to confirm):
 | +0x7C, +0x80 | 0 | vary | song offsets and song data |
 | +0x84 | 0 | 0 | song count |
 | +0x88, +0x8C | 0 | 0 | MIDI instruments and samples (books with songs) |
-| +0x90 | 0 | end of data | records filled with `FF` (bookmarks?) |
+| +0x90 | 0 | end of data | music records |
 | +0x94 | 0 | 0 | ? |
 | +0xA0 | 0 | `Administrator` | user name (string) |
 
@@ -151,6 +151,9 @@ length byte followed by that many bytes. In a line:
 - `04 01 nn nn nn nn` starts link *nnnnnnnn* (big-endian) and `04 00` ends
   it (markup `~g{name}` … `~/g`). Links are numbered by name, in order of
   first appearance.
+- `04 02 nn nn nn nn` starts a link that plays song *nnnnnnnn* (big-endian),
+  ended by `04 00` (markup `~p{file}` … `~/p`). Like a link, one that wraps
+  starts again at the beginning of the next line.
 
 ### Layout (how Makebook 4.92 wraps text)
 
@@ -283,14 +286,20 @@ made earlier in the same session (for example `[0, −1, 8295, −1]`, where
 8295 is from a book built before). The engine stops at the first −1. We
 write no tail; the tests copy it from the original book.
 - +0x7C: song offset table, one u32 per song, relative to +0x80.
-- +0x80: song data. Each song is a standard MIDI file (`MThd` …) with a
-  short prefix (one byte, `09` in the Harry Potter book; not decoded).
-- +0x84: number of songs.
-- +0x88: MIDI instrument table (696 bytes) and +0x8C: instrument samples
-  (54,160 bytes); together these are Makebook's `midiinst.dat`, included
-  only in books with songs.
-- +0x90: records filled with `FF` (36 bytes in most books); probably
-  default bookmark slots. Not decoded.
+- +0x80: songs, one after another (not aligned): the percussion channel
+  (one byte, 0-based), then the song as a MIDI file (see "Songs" below).
+  The section is padded to 4 bytes.
+- +0x84: number of songs. Songs are numbered by file name as written, in
+  order of first use by `~p`, `~ms`, `~mc` or `~mt`.
+- +0x88: MIDI instrument table (0x2B8 bytes) and +0x8C (= +0x88 + 0x2B8):
+  instrument samples. Together these are Makebook's `midiinst.dat`, copied
+  whole, and only into books with songs; otherwise both fields are 0.
+- +0x90: music records, 12 bytes each, three u32s `(line, 0, song)`:
+  record 0 is the splash screen's song (`~ms`) and record 1 the cover's
+  (`~mc`), both with line 0, or all `FF` if not set; then one record per
+  `~mt{file}` (`line` = the line it is on) or `~mt{}` (song −1: music off
+  from that line), in text order; then a record of all `FF`. A book without
+  music has three `FF` records.
 
 ### Order of the book data
 
@@ -310,8 +319,49 @@ padded with zeros to a power of two.
 - Non-ASCII characters are numbered (`80 nn`) in order of first appearance
   in the book.
 
-Not decoded yet: the song prefix and background music, the +0x90 records,
-and where (if anywhere) `~i` is recorded.
+Not decoded yet: where (if anywhere) `~i` is recorded.
+
+### Songs
+
+Makebook converts each MIDI file for the reader's music engine. The result
+is a format 0 file with one track, whose ticks are 1/60 s frames (header
+`MThd 00000006 0000 0001 001E`, no tempo event: 30 ticks a beat at the
+default 500,000 µs a beat). The conversion, from Makebook's code:
+
+- Format 0, 1 and 2 files are read; a format 2 file counts as one track.
+  Chunks other than `MTrk` are skipped. At most 48 tracks. SMPTE time
+  division isn't handled.
+- All tracks are played together, a tick at a time. An event's time is the
+  ticks since the last event written, turned into frames ×256 with the
+  tempo in force when it is written: `frames256 += (tempo / 16) · ticks · 30
+  / (division · 122)`, in 32-bit unsigned arithmetic (so a gap of more than
+  about 2³²/(30 · tempo/16) ticks wraps; about 4,580 ticks at 120 bpm). The
+  whole frames (`frames256 >> 8`) are written as the delta time and the
+  rest carried. The first event is counted from tick 1, so it comes a
+  tick late.
+- Events kept: note off (only if the note is sounding on that channel),
+  note on (only if not sounding; velocity 0 only if sounding), program
+  change, pitch bend, and controllers 5, 6, 7, 37, 38, 100 and 101.
+  Dropped: aftertouch, channel pressure, other controllers, system and meta
+  events. Output uses running status.
+- Meta events: end of track (`FF 2F`) ends the track; tempo (`FF 51`) sets
+  the tempo, but Makebook reads its first byte three times, so `07 A1 20`
+  gives 0x070707. A track that ends without `FF 2F` makes the file fail.
+- System exclusive (`F0`): Makebook skips data from the *start of the
+  track* rather than from the current position (one byte, or if it is
+  below 0x80, up to and including the next byte of 0x80 or more), and the
+  current position stays where it is. `F1`/`F3` skip one byte, `F2` two,
+  and status bytes `F0`–`FE` take over the running status.
+- Delta times are written as 7-bit groups, high first, but zero groups other
+  than the last are left out (so 16,384 frames or more can come out wrong).
+- The track ends with `00 FF 2F 00`, and its length is filled in.
+- Percussion channel: 9 (MIDI channel 10), unless channel 15 is used and
+  has no program change, in which case 15; but 9 again if channel 9 is
+  used without a program change. "Used" counts any status byte with that
+  channel, including `F0`–`FE` by their low nibble.
+
+A song that can't be read or converted is left out with "Error in file
+…", and its markup ignored (a `~p` link's end code is still written).
 
 ## GB book ROMs
 
@@ -330,6 +380,10 @@ Tags in the source text (4.92b, GBA):
 | `~t{name}` | link target |
 | `~g{name}` … `~/g` | link to the target `name` |
 | `~b{file}` | picture (JPEG or BMP, relative to the text file) |
+| `~p{file}` … `~/p` | link that plays a song (MIDI file) |
+| `~ms{file}` | song for the splash screen |
+| `~mc{file}` | song for the cover |
+| `~mt{file}` | background song from this line on; `~mt{}` stops it |
 
 Older versions also used `~~` for a chapter. Placement inside a paragraph
 matters; see the layout rules above.
