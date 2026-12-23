@@ -134,8 +134,11 @@ length byte followed by that many bytes. In a line:
 - `80 nn` is glyph *nn* of the book's own glyph table (characters outside
   ASCII, such as the cp1252 apostrophe in `picTest`);
 - `01 xx ...` is a command: `01 0D` starts a paragraph or blank line,
-  `01 28 03 pp pp ss` is strip *ss* of picture *pppp* (a picture is drawn as
-  one strip per line). Other commands not decoded yet.
+  `01 hh 03 pp pp ss` is strip *ss* of picture *pppp*, drawn *hh* pixels
+  tall (`28` = 40 in picTest, `48` = 72 in The Child Thief; a picture is
+  drawn as one strip per line). Other commands not decoded yet;
+- `04 01 nn nn nn nn` starts a link to target *nnnnnnnn* (big-endian) and
+  `04 00` ends it (markup `~g{name}` … `~/g`).
 
 A line that wraps at a space does not store the space. With the default
 settings, a single newline in the source text is a space, and a blank line
@@ -167,7 +170,37 @@ literal/length symbols, 30 distance symbols). Differences from Deflate:
    use Deflate's base and extra-bit tables, except that symbol 285 means
    length **259** (Deflate: 258).
 
-The rest of the book data (glyph table, pictures, MIDI, links, index) is not
+**Frequency scaling.** Makebook counts each symbol in the block, then
+divides every count by (largest count ÷ 255) + 1, integer division, keeping
+at least 1 for any symbol that occurs. Blocks hold at most 4,096 bytes of
+decompressed text.
+
+**Known Makebook 4.92b bug.** Its LZ77 match finder occasionally emits
+matches that point at the wrong text, sometimes even before the start of the
+block. The engine decodes these faithfully, so the reader shows garbled text
+(and, for references before the block, whatever is in RAM there). Seen in 3
+of the 1,124 blocks of a KJV Bible book, all in very repetitive passages
+(census lists in Numbers). Our encoder must not reproduce this; our decoder
+reports it as an error.
+
+### Glyphs
+
+Field +0x28 points to the book's glyph table: 33-byte records as in v1
+fonts, starting at character 0x20. The engine uses bits 0–4 of the width
+byte as the width (bit 7 = combining). Records 0x20–0x7F are ASCII; record
+0x80 + *nn* is the glyph for `80 nn` in the text. Field +0x08 is the line
+height (12 for Font_12).
+
+### Links, volumes and pictures
+
+- +0x48: link targets, one u32 line number per target, ended by −1
+  (markup `~t{name}`).
+- +0x4C: volume starts, u32 line numbers ended by −1 (markup `~v`; shown on
+  the progress bar).
+- +0x58/+0x5C/+0x60: picture table and count. A JPEG picture record is
+  `02 ww hh` followed by the JPEG file unchanged (`~b{file.jpg}`).
+
+The rest of the book data (MIDI, index marks, bitmap pictures) is not
 decoded yet.
 
 ## GB book ROMs

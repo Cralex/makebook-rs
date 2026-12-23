@@ -8,3 +8,4 @@
 *.gba
 *.sav
 .DS_Store
+__pycache__/
