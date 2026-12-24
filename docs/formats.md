@@ -404,7 +404,11 @@ default 500,000 µs a beat). The conversion, from Makebook's code:
   track* rather than from the current position (one byte, or if it is
   below 0x80, up to and including the next byte of 0x80 or more), and the
   current position stays where it is. `F1`/`F3` skip one byte, `F2` two,
-  and status bytes `F0`–`FE` take over the running status.
+  and status bytes `F0`–`FE` take over the running status. Makebook then
+  picks the system message by the byte it read, so a data byte under such
+  a running status is no event at all: it is left in place and read as the
+  next delta time. (Verified with generated songs covering each rule in
+  this list.)
 - Delta times are written as 7-bit groups, high first, but zero groups other
   than the last are left out (so 16,384 frames or more can come out wrong).
 - The track ends with `00 FF 2F 00`, and its length is filled in.

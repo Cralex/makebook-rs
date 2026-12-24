@@ -674,8 +674,14 @@ impl Layout<'_> {
     }
 
     fn picture(&mut self, path: &str) -> Result<(), Error> {
-        let pic = load_picture(&self.base_dir.join(path))?;
-        let n = self.pictures.len() as u16;
+        // A picture used again is stored once (by name as written).
+        let known = self.pictures.iter().position(|(name, _)| name == path);
+        let n = known.unwrap_or(self.pictures.len()) as u16;
+        let new = match known {
+            Some(_) => None,
+            None => Some(load_picture(&self.base_dir.join(path))?),
+        };
+        let pic = new.as_ref().unwrap_or_else(|| &self.pictures[n as usize].1);
         let strips = pic.height.div_ceil(u32::from(self.font.height));
         let x = (self.screen.width.saturating_sub(pic.width) / 2) as u8;
         for s in 0..strips {
@@ -684,7 +690,9 @@ impl Layout<'_> {
             line.push(s as u8);
             self.lines.push(line);
         }
-        self.pictures.push((path.to_owned(), pic));
+        if let Some(pic) = new {
+            self.pictures.push((path.to_owned(), pic));
+        }
         Ok(())
     }
 

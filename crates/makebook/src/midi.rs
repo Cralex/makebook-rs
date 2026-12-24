@@ -196,6 +196,10 @@ impl Converter<'_> {
                     let (l, h) = (self.read(t, true)?, self.read(t, true)?);
                     self.event(status, &[l, h]);
                 }
+                // Makebook picks the system message by the byte it read: a data
+                // byte under a running status of F0–FE matches none of them,
+                // so it is left to be read as the next delta time.
+                _ if b & 0x80 == 0 => {}
                 _ => match status {
                     0xF0 => self.sysex(t)?,
                     0xF1 | 0xF3 => self.tracks[t].pos += 1,
@@ -432,6 +436,22 @@ mod tests {
         let s = convert(&smf(0, 30, &[t])).unwrap();
         let expect = (31_250u32.wrapping_mul(4_600).wrapping_mul(30) / 3_660) >> 8;
         assert_eq!(body(&s)[4..5], [expect as u8]);
+    }
+
+    #[test]
+    fn copies_makebooks_sysex_quirks() {
+        // F0 skips from the track's start (00 C0), so reading goes on two
+        // bytes later, at 7F: a delay of 127 ticks. The data bytes 09 and 01
+        // under the running status F0 are no events, so they are read as
+        // delays too: 127 + 9 + 1 = 137 ticks (137 frames at 30 a beat).
+        let t: &[u8] = &[
+            0x00, 0xC0, 0x13, //
+            0x00, 0xF0, 0x05, 0x7E, 0x7F, 0x09, 0x01, 0xF7, //
+            0x00, 0x90, 0x43, 0x64, //
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let s = convert(&smf(0, 30, &[t])).unwrap();
+        assert_eq!(body(&s)[..8], [1, 0xC0, 0x13, 0x81, 0x09, 0x90, 0x43, 0x64]);
     }
 
     #[test]

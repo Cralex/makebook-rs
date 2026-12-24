@@ -40,8 +40,12 @@ fn rebuild(template: &[u8], font: &Font, source: &Path, book: &Path) -> Result<(
     let lines = Book::new(&orig).and_then(|b| b.lines()).map_err(|e| e.to_string())?;
     let ltr = rebuild_with(template, font, source, book, None);
     if ltr.is_err() && !lines.is_empty() && lines.iter().all(|l| l.first() == Some(&0x01)) {
+        // On failure, report the right-to-left difference if some line is
+        // right-aligned: `01 x` with x past the indent.
+        let rtl = lines.iter().any(|l| l.get(1).is_some_and(|&x| x > 0x0D));
         return rebuild_with(template, font, source, book, Some(1255))
-            .or_else(|e| rebuild_with(template, font, source, book, Some(1256)).map_err(|_| e));
+            .or_else(|_| rebuild_with(template, font, source, book, Some(1256)))
+            .or_else(|e| if rtl { Err(e) } else { ltr });
     }
     ltr
 }
@@ -69,6 +73,7 @@ fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_p
         pad_to_power_of_two: orig.len().is_power_of_two(),
         base_dir: source.parent().unwrap().to_owned(),
         code_page: code_page.unwrap_or(1252),
+        instruments: std::fs::read(root().join("makebook-4.92b/midiinst.dat")).ok(),
         ..Default::default()
     };
     let raw = std::fs::read(source).unwrap();
@@ -85,6 +90,7 @@ fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_p
         built = build::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
     }
     if let Some(n) = built.lines.iter().zip(&theirs).position(|(a, b)| a != b) {
+        if std::env::var_os("MB_DEBUG").is_some() { eprintln!("{}:{n}\nours   {:02x?}\ntheirs {:02x?}", book.display(), built.lines[n], theirs[n]); }
         return Err(format!("line {n} differs"));
     }
     if built.lines.len() != theirs.len() {
