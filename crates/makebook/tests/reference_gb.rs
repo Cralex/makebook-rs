@@ -35,34 +35,62 @@ fn row(b: &[u8], glyphs: &[char]) -> String {
 /// Rebuild with two newlines a paragraph, Makebook's default, then with one
 /// ("Reduce Sequence of NewLines" unchecked) if the lines differ.
 fn rebuild(template: &[u8], fonts: &[(u8, Font)], source: &Path, book: &Path) -> Result<(), String> {
-    // A right-to-left book (Hebrew or Arabic text) starts every text line
-    // with `01 x`: then try both code pages too. So does an LTR book whose
-    // lines are all indented, so try LTR first.
+    // Settings the book doesn't record: the font (of the book's height), the
+    // code page and newlines a paragraph. Report the difference found
+    // furthest into the book.
     let orig = std::fs::read(book).map_err(|e| e.to_string())?;
-    let lines = Book::new(&orig).and_then(|b| b.lines()).map_err(|e| format!("not a 4.92 GB book: {e}"))?;
-    let rtl = lines.len() > 2 && lines[2..].iter().all(|(_, l)| l.first() == Some(&0x01));
-    let code_pages: &[Option<u16>] = if rtl { &[None, Some(1255), Some(1256)] } else { &[None] };
-    let mut first_err = None;
-    for &cp in code_pages {
-        for npp in [2, 1] {
-            match rebuild_with(template, fonts, source, book, npp, cp) {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    let retry = e.starts_with("line ") || e.contains(" lines, ");
-                    first_err.get_or_insert(e);
-                    if !retry {
-                        break;
+    Book::new(&orig).and_then(|b| b.lines()).map_err(|e| format!("not a 4.92 GB book: {e}"))?;
+    let mut best: Option<String> = None;
+    for cp in code_pages(source) {
+        for (_, font) in fonts.iter().filter(|(h, _)| *h == orig[0x151]) {
+            for npp in [2, 1] {
+                match rebuild_with(template, font, source, book, npp, cp) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        let retry = e.starts_with("line ") || e.contains(" lines, ");
+                        best = Some(match best { Some(b) => furthest(b, e), None => e });
+                        if !retry {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
-    Err(first_err.unwrap())
+    Err(best.unwrap_or_else(|| "no font of the book's height".into()))
+}
+
+/// Code pages to try for a source: as UTF-8 or 1252 first, then the
+/// right-to-left and CJK pages (an ASCII text can be built with any of
+/// them, with different results).
+fn code_pages(_source: &Path) -> [Option<u16>; 7] {
+    [None, Some(1255), Some(1256), Some(932), Some(936), Some(949), Some(950)]
+}
+
+/// The indent the book was made with: the x of its first `01 x` line, for
+/// a left-to-right book (Makebook's default depends on the font selected
+/// when the text was opened, which needn't be the book's).
+fn book_indent<'a>(mut lines: impl Iterator<Item = &'a [u8]>, code_page: Option<u16>) -> Option<u8> {
+    if code_page.is_some_and(makebook::codepage::is_right_to_left) {
+        return None;
+    }
+    lines.find_map(|l| if l.first() == Some(&0x01) && l.get(1).is_some_and(|&x| x > 0) { l.get(1).copied() } else { None })
+}
+
+/// Of two differences, the one found further into the book: past every
+/// line (a byte, size or table difference), or at a later line.
+fn furthest(a: String, b: String) -> String {
+    let rank = |e: &str| match e.strip_prefix("line ").and_then(|r| r.split(' ').next()?.parse::<usize>().ok()) {
+        Some(n) => n,
+        None if e.starts_with("byte ") || e.starts_with("size ") || e.contains("differ") => usize::MAX,
+        None => 0,
+    };
+    if rank(&b) > rank(&a) { b } else { a }
 }
 
 fn rebuild_with(
     template: &[u8],
-    fonts: &[(u8, Font)],
+    font: &Font,
     source: &Path,
     book: &Path,
     npp: usize,
@@ -70,7 +98,6 @@ fn rebuild_with(
 ) -> Result<(), String> {
     let orig = std::fs::read(book).map_err(|e| e.to_string())?;
     let theirs = Book::new(&orig).map_err(|e| format!("not a 4.92 GB book: {e}"))?;
-    let font = &fonts.iter().find(|(h, _)| *h == orig[0x151]).ok_or("no font of that height")?.1;
     let raw = std::fs::read(source).unwrap();
     let text = match code_page {
         Some(cp) => makebook::codepage::decode(&raw, cp).unwrap(),
@@ -82,6 +109,7 @@ fn rebuild_with(
         base_dir: source.parent().unwrap().to_owned(),
         newlines_per_paragraph: npp,
         code_page: code_page.unwrap_or(1252),
+        indent: book_indent(lines.iter().map(|(_, l)| &l[..]), code_page).unwrap_or_else(|| makebook::codepage::default_indent(code_page.unwrap_or(1252), font.height)),
         ..Default::default()
     };
     let first = gb::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
@@ -127,7 +155,7 @@ fn rebuild_with(
 fn rebuild_gb_corpus() {
     let dist = root().join("makebook-4.92b");
     let Ok(template) = std::fs::read(dist.join("book.gb")) else { return };
-    let fonts: Vec<(u8, Font)> = ["Font_8.gbf", "Font_12.gbf", "Font_16.gbf"]
+    let fonts: Vec<(u8, Font)> = ["Font_8.gbf", "Font_12.gbf", "Font_16.gbf", "F_Trd_Ch12.gbf"]
         .iter()
         .filter_map(|f| Font::parse(&std::fs::read(dist.join(f)).ok()?).ok())
         .map(|f| (f.height, f))

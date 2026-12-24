@@ -26,23 +26,25 @@ Early work. What works today:
   layout, chapters and volumes, and 1-bit BMP pictures. GB books have no
   links or songs. Books rebuild byte for byte the same as Makebook's, apart
   from leftover bytes at the end of each bank (see `docs/formats.md`).
-
 - Right-to-left text (Hebrew and Arabic, code pages 1255 and 1256), laid
   out as Makebook does: lines reversed and right-aligned, Arabic letters
   shaped. Give `--code-page 1255` or `--code-page 1256`, also for a UTF-8
   file.
-
-Not yet: CJK text (code pages 932, 936, 949 and 950).
+- CJK text (Japanese, Chinese and Korean, code pages 932, 936, 949 and
+  950), laid out as Makebook does: lines broken at any character, with its
+  line-break rules for punctuation. Give the code page with `--code-page`.
 
 Planned:
 
-1. The remaining text features.
+1. Checking the remaining corners against Makebook, such as pictures in CJK
+   text.
 2. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
 3. New, freely licensed GB and GBA reader engines, so no original files are
    needed.
 4. An option to convert songs without Makebook's MIDI bugs (tempo changes
-   misread, System Exclusive skipped from the wrong place, 32-bit overflow on
+   misread, System Exclusive skipped from the wrong place and its data bytes
+   read as delays, 32-bit overflow on
    long gaps, missing zero groups in long delta times; see
    `docs/formats.md`), keeping the compatible conversion as the default.
 5. Accept more picture files than Makebook does (GB pictures of any width or

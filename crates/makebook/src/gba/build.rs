@@ -14,6 +14,8 @@ use crate::midi::{self, Song};
 
 use crate::Error;
 
+mod cjk;
+
 /// Line widths for a screen.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Screen {
@@ -158,13 +160,8 @@ struct Paragraph {
 }
 
 /// Split source text into paragraphs and parse markup.
-fn parse(text: &str, newlines_per_paragraph: usize) -> Vec<Paragraph> {
-    let text = text.replace("\r\n", "\n");
-    let npp = newlines_per_paragraph.max(1);
-    let chars: Vec<char> = text.chars().collect();
-    let mut paras = Vec::new();
-    let mut items = Vec::new();
-    let mut i = 0;
+/// The markup tag at `chars[i]` (a `~`), and where it ends.
+fn tag_at(chars: &[char], i: usize) -> Option<(Item, usize)> {
     let braced = |i: usize| -> Option<(String, usize)> {
         if chars.get(i) != Some(&'{') {
             return None;
@@ -172,6 +169,38 @@ fn parse(text: &str, newlines_per_paragraph: usize) -> Vec<Paragraph> {
         let end = chars[i + 1..].iter().position(|&c| c == '}')? + i + 1;
         Some((chars[i + 1..end].iter().collect::<String>().trim().to_owned(), end + 1))
     };
+    let next = chars.get(i + 1).copied();
+    match next.map(|c| c.to_ascii_lowercase()) {
+        Some('v') => Some((Item::Volume, i + 2)),
+        Some('i') => Some((Item::Index, i + 2)),
+        Some('c') => Some((Item::NoIndent, i + 2)),
+        Some('t') => braced(i + 2).map(|(n, e)| (Item::Target(n), e)),
+        Some('g') => braced(i + 2).map(|(n, e)| (Item::LinkStart(n), e)),
+        Some('b') => braced(i + 2).map(|(n, e)| (Item::Picture(n), e)),
+        Some('p') => braced(i + 2).map(|(n, e)| (Item::PlayStart(n), e)),
+        Some('m') => {
+            let slot = match chars.get(i + 2).map(|c| c.to_ascii_lowercase()) {
+                Some('s') => Some(MusicSlot::Splash),
+                Some('c') => Some(MusicSlot::Cover),
+                Some('t') => Some(MusicSlot::Text),
+                _ => None,
+            };
+            slot.and_then(|slot| braced(i + 3).map(|(n, e)| (Item::Music(slot, n), e)))
+        }
+        Some('/') if chars.get(i + 2).is_some_and(|c| c.eq_ignore_ascii_case(&'g') || c.eq_ignore_ascii_case(&'p')) => {
+            Some((Item::LinkEnd, i + 3))
+        }
+        _ => None,
+    }
+}
+
+fn parse(text: &str, newlines_per_paragraph: usize) -> Vec<Paragraph> {
+    let text = text.replace("\r\n", "\n");
+    let npp = newlines_per_paragraph.max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let mut paras = Vec::new();
+    let mut items = Vec::new();
+    let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if c == '\n' {
@@ -187,29 +216,7 @@ fn parse(text: &str, newlines_per_paragraph: usize) -> Vec<Paragraph> {
             continue;
         }
         if c == '~' {
-            let next = chars.get(i + 1).copied();
-            let tag = match next.map(|c| c.to_ascii_lowercase()) {
-                Some('v') => Some((Item::Volume, i + 2)),
-                Some('i') => Some((Item::Index, i + 2)),
-                Some('c') => Some((Item::NoIndent, i + 2)),
-                Some('t') => braced(i + 2).map(|(n, e)| (Item::Target(n), e)),
-                Some('g') => braced(i + 2).map(|(n, e)| (Item::LinkStart(n), e)),
-                Some('b') => braced(i + 2).map(|(n, e)| (Item::Picture(n), e)),
-                Some('p') => braced(i + 2).map(|(n, e)| (Item::PlayStart(n), e)),
-                Some('m') => {
-                    let slot = match chars.get(i + 2).map(|c| c.to_ascii_lowercase()) {
-                        Some('s') => Some(MusicSlot::Splash),
-                        Some('c') => Some(MusicSlot::Cover),
-                        Some('t') => Some(MusicSlot::Text),
-                        _ => None,
-                    };
-                    slot.and_then(|slot| braced(i + 3).map(|(n, e)| (Item::Music(slot, n), e)))
-                }
-                Some('/') if chars.get(i + 2).is_some_and(|c| c.eq_ignore_ascii_case(&'g') || c.eq_ignore_ascii_case(&'p')) => {
-                    Some((Item::LinkEnd, i + 3))
-                }
-                _ => None,
-            };
+            let tag = tag_at(&chars, i);
             if let Some((item, end)) = tag {
                 // `~v`, `~i` and `~c` are markers at the start of a
                 // paragraph. Inside one they end the line first, except
@@ -404,6 +411,8 @@ pub(crate) struct Layout<'a> {
     rtl: bool,
     /// Shape Arabic letters (code page 1256).
     arabic: bool,
+    /// The text's code page (CJK pages have their own layout).
+    code_page: u16,
     /// Laying out for the GB reader (no links, pictures or songs).
     gb: bool,
     /// `~v` and `~c` in text order, with the line they apply to.
@@ -1020,6 +1029,7 @@ pub(crate) fn lay_out<'a>(
         screen,
         rtl: crate::codepage::is_right_to_left(code_page),
         arabic: code_page == 1256,
+        code_page,
         gb,
         markers: Vec::new(),
         font,
@@ -1041,6 +1051,10 @@ pub(crate) fn lay_out<'a>(
         warnings: Vec::new(),
         base_dir: base_dir.to_owned(),
     };
+    if matches!(code_page, 932 | 936 | 949 | 950) {
+        layout.cjk(source, newlines_per_paragraph)?;
+        return Ok(layout);
+    }
     let mut dropped = false;
     for mut p in parse(source, newlines_per_paragraph) {
         if gb {

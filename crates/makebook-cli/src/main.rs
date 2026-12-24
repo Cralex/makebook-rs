@@ -66,6 +66,10 @@ struct BuildArgs {
     /// Name written to the GBA user name field
     #[arg(long, default_value = "")]
     user_name: String,
+    /// Paragraph indent in pixels [default: 13; for Chinese (code pages 936
+    /// and 950), the font's height × 2 + 3, as Makebook sets it]
+    #[arg(long)]
+    indent: Option<u8>,
     /// Newlines that end a paragraph (1 or 2)
     #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=2))]
     newlines: u8,
@@ -184,6 +188,7 @@ fn main() -> Result<()> {
             let title = a.title.unwrap_or(stem);
             let scroll_language = scroll_language(&a.scroll_language)?;
             let gb = is_gb(&template);
+            let indent = a.indent.unwrap_or_else(|| makebook::codepage::default_indent(a.code_page, font.height));
             let (title_text, author_text) = if a.center_title {
                 let width = if gb { 160 } else { 240 };
                 // Makebook leaves a GB book's second line alone when the
@@ -207,11 +212,11 @@ fn main() -> Result<()> {
                     scroll_language,
                     splash_count: a.splash_count,
                     code_page: a.code_page,
+                    indent,
                     cart_type: a.cart_type.unwrap_or(defaults.cart_type),
                     ram_size: a.ram_size.unwrap_or(defaults.ram_size),
                     newlines_per_paragraph: usize::from(a.newlines),
                     base_dir: a.input.parent().map(PathBuf::from).unwrap_or_default(),
-                    ..Default::default()
                 };
                 let built = makebook::gb::build(&template, &font, &source, &opts)?;
                 for w in &built.warnings {
@@ -242,6 +247,7 @@ fn main() -> Result<()> {
                 author: author_text,
                 scroll_language,
                 code_page: a.code_page,
+                indent,
                 user_name: a.user_name,
                 newlines_per_paragraph: usize::from(a.newlines),
                 pad_to_power_of_two: !a.no_pad,

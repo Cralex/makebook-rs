@@ -32,22 +32,47 @@ fn label(r: &[u8], at: usize, glyphs: &[char]) -> String {
 
 /// Rebuild `book` from `source` with the settings recorded in it. Returns
 /// a description of the first difference, if any.
-fn rebuild(template: &[u8], font: &Font, source: &Path, book: &Path) -> Result<(), String> {
-    let orig = std::fs::read(book).unwrap();
-    // A right-to-left book (Hebrew or Arabic text) starts every line with
-    // `01 x`: then try both code pages too. So does an LTR book whose lines
-    // are all indented, so try LTR first.
-    let lines = Book::new(&orig).and_then(|b| b.lines()).map_err(|e| e.to_string())?;
-    let ltr = rebuild_with(template, font, source, book, None);
-    if ltr.is_err() && !lines.is_empty() && lines.iter().all(|l| l.first() == Some(&0x01)) {
-        // On failure, report the right-to-left difference if some line is
-        // right-aligned: `01 x` with x past the indent.
-        let rtl = lines.iter().any(|l| l.get(1).is_some_and(|&x| x > 0x0D));
-        return rebuild_with(template, font, source, book, Some(1255))
-            .or_else(|_| rebuild_with(template, font, source, book, Some(1256)))
-            .or_else(|e| if rtl { Err(e) } else { ltr });
+fn rebuild(template: &[u8], fonts: &[&Font], source: &Path, book: &Path) -> Result<(), String> {
+    // Settings the book doesn't record: the font (of the book's height) and
+    // the code page. Report the difference found furthest into the book.
+    let mut best: Option<String> = None;
+    for cp in code_pages(source) {
+        for font in fonts {
+            match rebuild_with(template, font, source, book, cp) {
+                Ok(()) => return Ok(()),
+                Err(e) => best = Some(match best { Some(b) => furthest(b, e), None => e }),
+            }
+        }
     }
-    ltr
+    Err(best.unwrap_or_else(|| "no font of the book's height".into()))
+}
+
+/// Code pages to try for a source: as UTF-8 or 1252 first, then the
+/// right-to-left and CJK pages (an ASCII text can be built with any of
+/// them, with different results).
+fn code_pages(_source: &Path) -> [Option<u16>; 7] {
+    [None, Some(1255), Some(1256), Some(932), Some(936), Some(949), Some(950)]
+}
+
+/// The indent the book was made with: the x of its first `01 x` line, for
+/// a left-to-right book (Makebook's default depends on the font selected
+/// when the text was opened, which needn't be the book's).
+fn book_indent<'a>(mut lines: impl Iterator<Item = &'a [u8]>, code_page: Option<u16>) -> Option<u8> {
+    if code_page.is_some_and(makebook::codepage::is_right_to_left) {
+        return None;
+    }
+    lines.find_map(|l| if l.first() == Some(&0x01) && l.get(1).is_some_and(|&x| x > 0) { l.get(1).copied() } else { None })
+}
+
+/// Of two differences, the one found further into the book: past every
+/// line (a byte, size or table difference), or at a later line.
+fn furthest(a: String, b: String) -> String {
+    let rank = |e: &str| match e.strip_prefix("line ").and_then(|r| r.split(' ').next()?.parse::<usize>().ok()) {
+        Some(n) => n,
+        None if e.starts_with("byte ") || e.starts_with("size ") || e.contains("differ") => usize::MAX,
+        None => 0,
+    };
+    if rank(&b) > rank(&a) { b } else { a }
 }
 
 fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_page: Option<u16>) -> Result<(), String> {
@@ -73,6 +98,7 @@ fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_p
         pad_to_power_of_two: orig.len().is_power_of_two(),
         base_dir: source.parent().unwrap().to_owned(),
         code_page: code_page.unwrap_or(1252),
+        indent: book_indent(theirs.iter().map(|l| &l[..]), code_page).unwrap_or_else(|| makebook::codepage::default_indent(code_page.unwrap_or(1252), font.height)),
         instruments: std::fs::read(root().join("makebook-4.92b/midiinst.dat")).ok(),
         ..Default::default()
     };
@@ -116,7 +142,7 @@ fn rebuild_samples_byte_for_byte() {
     };
     let font = Font::parse(&font).unwrap();
     for (src, book) in [("samples/fontchars.txt", "samples/fontchars.gba"), ("test/picTest.txt", "test/picTest.gba")] {
-        rebuild(&template, &font, &dist.join(src), &dist.join(book)).unwrap_or_else(|e| panic!("{book}: {e}"));
+        rebuild(&template, &[&font], &dist.join(src), &dist.join(book)).unwrap_or_else(|e| panic!("{book}: {e}"));
     }
 }
 
@@ -128,16 +154,17 @@ fn rebuild_corpus() {
     let dist = root().join("makebook-4.92b");
     let Ok(template) = std::fs::read(dist.join("book.gba")) else { return };
     // The font with the book's line height (field +0x08); Font_12 if none.
-    let fonts: Vec<Font> = ["Font_12.gbf", "Font_8.gbf", "Font_16.gbf"]
+    let fonts: Vec<Font> = ["Font_12.gbf", "Font_8.gbf", "Font_16.gbf", "F_Trd_Ch12.gbf"]
         .iter()
         .filter_map(|f| Font::parse(&std::fs::read(dist.join(f)).ok()?).ok())
         .collect();
     if fonts.is_empty() {
         return;
     }
-    let font_for = |book: &Path| -> &Font {
+    let fonts_for = |book: &Path| -> Vec<&Font> {
         let height = std::fs::read(book).ok().and_then(|d| d.get(0x10008).copied());
-        fonts.iter().find(|f| Some(f.height) == height).unwrap_or(&fonts[0])
+        let same: Vec<&Font> = fonts.iter().filter(|f| Some(f.height) == height).collect();
+        if same.is_empty() { vec![&fonts[0]] } else { same }
     };
     let mut pairs = Vec::new();
     let mut dirs = vec![root()];
@@ -157,7 +184,7 @@ fn rebuild_corpus() {
     let mut report = Vec::new();
     let mut ok = 0;
     for book in &pairs {
-        match rebuild(&template, font_for(book), &book.with_extension("txt"), book) {
+        match rebuild(&template, &fonts_for(book), &book.with_extension("txt"), book) {
             Ok(()) => ok += 1,
             Err(e) => report.push(format!("{}: {e}", book.strip_prefix(root()).unwrap_or(book).display())),
         }

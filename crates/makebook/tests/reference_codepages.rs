@@ -45,3 +45,48 @@ fn single_byte_code_pages_match_makebook() {
     }
     assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
+
+/// Makebook's mappings for codes 0x00–0x7F and 0x8000–0xFFFF.
+fn double_table(text: &str) -> std::collections::HashMap<u32, char> {
+    let mut out = std::collections::HashMap::new();
+    for line in text.lines().skip(1) {
+        let mut f = line.split_whitespace();
+        let (Some(a), Some(b)) = (f.next(), f.next()) else { continue };
+        let (Ok(a), Ok(b)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16)) else { continue };
+        out.insert(a, char::from_u32(b).unwrap_or('\0'));
+    }
+    out
+}
+
+#[test]
+fn double_byte_code_pages_match_makebook() {
+    let mut differences = Vec::new();
+    for cp in [932u16, 936, 949, 950] {
+        let Ok(raw) = std::fs::read(dist().join(format!("gbfd{cp}.gfd"))) else {
+            eprintln!("skipping: gbfd{cp}.gfd not found");
+            return;
+        };
+        let theirs = double_table(&String::from_utf8_lossy(&raw));
+        let mut n = 0;
+        for code in (0x01..0x80u32).chain(0x8001..=0xFFFF) {
+            if code >= 0x8000 && code & 0xFF == 0 {
+                continue;
+            }
+            let bytes: Vec<u8> = if code < 0x80 { vec![code as u8] } else { vec![(code >> 8) as u8, code as u8] };
+            let ours = makebook::codepage::decode(&bytes, cp).unwrap();
+            let mut t = theirs.get(&code).copied().unwrap_or('\0');
+            if code == 0x0A || code == 0x0D {
+                // Line ends are found before the table is used.
+                t = char::from_u32(code).unwrap();
+            }
+            if ours.chars().collect::<Vec<_>>() != [t] {
+                n += 1;
+                if std::env::var_os("MB_ALL").is_some() || differences.len() < 40 {
+                    differences.push(format!("{cp} {code:#06x}: Makebook U+{:04X}, ours {:?}", t as u32, ours));
+                }
+            }
+        }
+        eprintln!("{cp}: {n} differences");
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+}

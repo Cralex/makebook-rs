@@ -256,6 +256,48 @@ isolated, final, initial and medial forms.
   that follows it, so those letters are never reshaped but count as joining
   on both sides. The rows for U+0677 and U+06B8 give U+0001 as some forms.
 
+### CJK text (code pages 932, 936, 949 and 950)
+
+Japanese, Chinese and Korean text has a layout of its own (4.92b:
+0x416160), verified by rebuilding test books in all four code pages, GB
+and GBA, byte for byte.
+
+- **Reading.** Every byte of 0x80 or more starts a two-byte code, looked up
+  in Makebook's table (Windows' mapping, with user-defined areas in the
+  Private Use Area); a code the table lacks is U+0000. So in 932 the
+  half-width katakana, single bytes there, are read in pairs, and a pair
+  can swallow the first byte of the next character. A lead byte at the end
+  of the file is dropped.
+- **Indent.** Makebook's open dialog sets the indent from the font then
+  selected: 2 × height + 2 for Chinese (936, 950), 12 otherwise; the book
+  gets that plus 1 (27 or 13 with a 12 px font).
+- **Lines** are filled a character at a time: there are no words, any
+  character (Latin letters included) can end a line, and no hyphen is
+  added. A line's width starts at 1 (or at the indent) and a character
+  goes on it if the width stays below screen width − 1.
+- **Spaces.** A run of spaces (ASCII or U+3000) is one ideographic space,
+  U+3000. Korean (949) keeps every space as it is. Either way a space goes
+  on the line whatever the width, so it can run past the edge.
+- **Line-break rules.** When a character doesn't fit, Makebook first moves
+  the line's last character down to the next line if it may not end a
+  line (‘ “ 〈 《 「 『 【 〔 （ ［ ｛). Then, if the character that didn't
+  fit may not start a line, it moves the character now last down too.
+  Characters that may not start a line: ’ ” 、 。 〉 》 」 』 】 〕, the
+  small kana ぁぃぅぇぉっゃゅょゎ ァィゥェォッャュョヮヵヶ, and ！ ） ， ． ： ；
+  ？ ］ ｝. Moved characters go to the next line in the order they were
+  moved (so two come out swapped).
+- **Newlines.** One newline is nothing (no space). Two end a paragraph;
+  each further newline adds an empty line (not an indent-only one). With
+  one newline a paragraph, every newline ends one, and each after the
+  first adds an empty line. There is no closing space.
+- **Markers and pictures** (`~v`, `~c`, `~i`, `~b`) and the end of the text
+  first end the line if it has anything on it, the indent included: so
+  `~c` at a paragraph's start leaves the indent alone on a line, and the
+  heading goes on the next, unindented line. The marker applies to that
+  next line.
+- **Links** are written as on the left-to-right path, but a link that
+  wraps doesn't repeat its start code on the next line.
+
 ### Text compression
 
 Compressed blocks (Makebook 4.7 and later) use a Deflate-like scheme:
