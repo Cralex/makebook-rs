@@ -283,7 +283,6 @@ type Bitmap = (u32, u32, Vec<(u8, u8, u8)>);
 
 /// Decode an uncompressed BMP (1, 4, 8 or 24 bits per pixel) to RGB
 /// pixels, top row first.
-
 fn decode_bmp(d: &[u8]) -> Option<Bitmap> {
     let u16_at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
     let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
