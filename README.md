@@ -25,8 +25,9 @@ Early work. What works today:
   uncompressed instead.
 - A GBA reader of its own (early; see [docs/reader.md](docs/reader.md)):
   books are built on it unless `--template` gives Makebook's. It reads
-  text, links, chapters, volumes and pictures, and shows splash screens of
-  your own (`--splash`), which Makebook can't. No music or bookmarks yet.
+  text, links, chapters, volumes and pictures, has bookmarks and settings,
+  and shows splash screens of your own (`--splash`), which Makebook can't.
+  No music yet.
 - Songs: MIDI files converted as Makebook converts them, for play links
   (`~p`) and splash, cover and background music (`~ms`, `~mc`, `~mt`).
   Books with songs also need `midiinst.dat` from your copy of Makebook.
@@ -71,7 +72,7 @@ Planned:
 
 1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-2. Finish the GBA reader (music, bookmarks, settings), then a GB reader and
+2. Finish the GBA reader (music, the index), then a GB reader and
    fonts of our own, so no original files are needed.
 3. An option to convert songs without Makebook's MIDI bugs (tempo changes
    misread, System Exclusive skipped from the wrong place and its data bytes

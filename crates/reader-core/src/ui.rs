@@ -5,7 +5,7 @@
 //! [`Reader::state`] when that changes.
 
 use crate::book::{field, Book};
-use crate::draw::{self, Frame, LinkSpan, Scheme, SCHEMES};
+use crate::draw::{self, Frame, Item, LinkSpan, Scheme, SCHEMES, SCHEME_NAMES};
 use crate::lz77;
 use crate::text::Text;
 
@@ -39,6 +39,15 @@ pub enum Scroll {
 impl Scroll {
     const ALL: [Scroll; 4] = [Scroll::Line, Scroll::Page, Scroll::Chapter, Scroll::Volume];
 
+    fn name(self) -> &'static [u8] {
+        match self {
+            Scroll::Line => b"Line",
+            Scroll::Page => b"Page",
+            Scroll::Chapter => b"Chapter",
+            Scroll::Volume => b"Volume",
+        }
+    }
+
     fn label(self) -> &'static [u8] {
         match self {
             Scroll::Line => b"Line",
@@ -54,7 +63,79 @@ enum Screen {
     Splash(u32),
     Cover,
     Reading,
+    Bookmarks,
+    Settings,
 }
+
+/// Bookmarks kept for each book.
+const MAX_BOOKMARKS: usize = 20;
+/// Bytes of its line a bookmark keeps, to show in the list.
+const SNIPPET: usize = 43;
+/// Bytes of a bookmark in the saved state.
+const BOOKMARK_LEN: usize = 5 + SNIPPET;
+
+#[derive(Clone, Copy)]
+struct Bookmark {
+    line: u32,
+    len: u8,
+    /// The start of the line's text, in the line's encoding, without
+    /// links or pictures.
+    snippet: [u8; SNIPPET],
+}
+
+impl Bookmark {
+    const NONE: Bookmark = Bookmark { line: 0, len: 0, snippet: [0; SNIPPET] };
+
+    fn new(line: u32, stored: &[u8]) -> Self {
+        let mut b = Bookmark { line, ..Bookmark::NONE };
+        let push = |bytes: &[u8], b: &mut Bookmark| {
+            let n = usize::from(b.len);
+            if n + bytes.len() > SNIPPET {
+                return false;
+            }
+            b.snippet[n..n + bytes.len()].copy_from_slice(bytes);
+            b.len += bytes.len() as u8;
+            true
+        };
+        // A gap between glyphs becomes a space (an indent, nothing).
+        let mut gap = false;
+        // The length without trailing spaces.
+        let mut keep = 0;
+        for item in draw::items(stored) {
+            let fits = match item {
+                Item::Glyph(g) => {
+                    let space = gap && b.len > 0 && push(b" ", &mut b);
+                    gap = false;
+                    let fits = if g < 0x60 { push(&[g as u8 + 0x20], &mut b) } else { push(&[0x80, (g - 0x60) as u8], &mut b) };
+                    if !fits && space {
+                        b.len -= 1;
+                    }
+                    if fits && g != 0 {
+                        keep = b.len;
+                    }
+                    fits
+                }
+                Item::Pen(_) => {
+                    gap = true;
+                    true
+                }
+                _ => true,
+            };
+            if !fits {
+                break;
+            }
+        }
+        b.len = keep;
+        b
+    }
+
+    fn snippet(&self) -> &[u8] {
+        &self.snippet[..usize::from(self.len)]
+    }
+}
+
+/// The settings screen's rows.
+const SETTINGS: [&[u8]; 4] = [b"Colours", b"Info bars", b"Scroll by", b"Opening screens"];
 
 /// Links visible on screen, for the cursor: (screen line, span).
 const MAX_LINKS: usize = 32;
@@ -65,9 +146,12 @@ const HISTORY: usize = 16;
 const REPEAT_DELAY: u32 = 18;
 const REPEAT_EVERY: u32 = 4;
 
-/// Length of [`Reader::state`].
-pub const STATE_LEN: usize = 16;
-const STATE_MAGIC: [u8; 4] = *b"MBR1";
+/// Length of [`Reader::state`]: 32 bytes of position and settings, then
+/// the bookmarks.
+pub const STATE_LEN: usize = 32 + BOOKMARK_LEN * MAX_BOOKMARKS;
+const STATE_MAGIC: [u8; 4] = *b"MBR2";
+/// The first version's 16 bytes: the same position and settings.
+const STATE_MAGIC_1: [u8; 4] = *b"MBR1";
 
 pub struct Reader<'a> {
     book: Book<'a>,
@@ -88,6 +172,15 @@ pub struct Reader<'a> {
     history: [u32; HISTORY],
     history_len: usize,
     held_for: u32,
+    bookmarks: [Bookmark; MAX_BOOKMARKS],
+    bookmark_count: usize,
+    /// Go straight to the text, past splash screens and the cover.
+    skip_opening: bool,
+    /// The chosen row of a list, and the first row shown.
+    sel: usize,
+    sel_top: usize,
+    /// A message for the bottom bar of a list, until the next key.
+    note: Option<&'static [u8]>,
     dirty: bool,
 }
 
@@ -111,6 +204,12 @@ impl<'a> Reader<'a> {
             history: [0; HISTORY],
             history_len: 0,
             held_for: 0,
+            bookmarks: [Bookmark::NONE; MAX_BOOKMARKS],
+            bookmark_count: 0,
+            skip_opening: false,
+            sel: 0,
+            sel_top: 0,
+            note: None,
             dirty: true,
         }
     }
@@ -124,18 +223,50 @@ impl<'a> Reader<'a> {
         s[12] = Scroll::ALL.iter().position(|&m| m == self.scroll).unwrap_or(1) as u8;
         s[13] = self.scheme as u8;
         s[14] = u8::from(self.bars);
+        s[15] = u8::from(self.skip_opening);
+        s[16] = self.bookmark_count as u8;
+        for (i, b) in self.bookmarks[..self.bookmark_count].iter().enumerate() {
+            let at = 32 + BOOKMARK_LEN * i;
+            s[at..at + 4].copy_from_slice(&b.line.to_le_bytes());
+            s[at + 4] = b.len;
+            s[at + 5..at + BOOKMARK_LEN].copy_from_slice(&b.snippet);
+        }
         s
     }
 
     /// Take back a saved state, if it is this book's.
     pub fn restore(&mut self, s: &[u8]) {
-        if s.len() < STATE_LEN || s[..4] != STATE_MAGIC || s[4..8] != self.book_id().to_le_bytes() {
+        let version = match s.get(..4) {
+            Some(m) if m == STATE_MAGIC && s.len() >= STATE_LEN => 2,
+            Some(m) if m == STATE_MAGIC_1 && s.len() >= 16 => 1,
+            _ => return,
+        };
+        if s[4..8] != self.book_id().to_le_bytes() {
             return;
         }
-        self.top = u32::from_le_bytes([s[8], s[9], s[10], s[11]]).min(self.book.line_count().saturating_sub(1));
+        let lines = self.book.line_count();
+        self.top = u32::from_le_bytes([s[8], s[9], s[10], s[11]]).min(lines.saturating_sub(1));
         self.scroll = Scroll::ALL.get(usize::from(s[12])).copied().unwrap_or(Scroll::Page);
         self.scheme = usize::from(s[13]) % SCHEMES.len();
         self.bars = s[14] != 0;
+        if version >= 2 {
+            self.skip_opening = s[15] != 0;
+            self.bookmark_count = 0;
+            for i in 0..usize::from(s[16]).min(MAX_BOOKMARKS) {
+                let r = &s[32 + BOOKMARK_LEN * i..32 + BOOKMARK_LEN * (i + 1)];
+                let line = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+                if line >= lines {
+                    continue;
+                }
+                let mut b = Bookmark { line, len: r[4].min(SNIPPET as u8), snippet: [0; SNIPPET] };
+                b.snippet.copy_from_slice(&r[5..]);
+                self.bookmarks[self.bookmark_count] = b;
+                self.bookmark_count += 1;
+            }
+        }
+        if self.skip_opening {
+            self.screen = Screen::Reading;
+        }
         self.dirty = true;
     }
 
@@ -222,14 +353,19 @@ impl<'a> Reader<'a> {
             return; // Music isn't played yet.
         }
         if let Some(target) = self.book.link_target(span.n) {
-            if self.history_len == HISTORY {
-                self.history.copy_within(1.., 0);
-                self.history_len -= 1;
-            }
-            self.history[self.history_len] = self.top;
-            self.history_len += 1;
-            self.go(target);
+            self.jump(target);
         }
+    }
+
+    /// Go to `line`, remembering where we were for B.
+    fn jump(&mut self, line: u32) {
+        if self.history_len == HISTORY {
+            self.history.copy_within(1.., 0);
+            self.history_len -= 1;
+        }
+        self.history[self.history_len] = self.top;
+        self.history_len += 1;
+        self.go(line);
     }
 
     fn back(&mut self) {
@@ -287,11 +423,134 @@ impl<'a> Reader<'a> {
                 }
             }
             Screen::Reading => self.reading(act),
+            Screen::Bookmarks => self.bookmarks_keys(act),
+            Screen::Settings => self.settings_keys(act),
         }
         core::mem::take(&mut self.dirty)
     }
 
+    fn open(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.sel = 0;
+        self.sel_top = 0;
+        self.note = None;
+        self.dirty = true;
+    }
+
+    fn close(&mut self) {
+        self.screen = Screen::Reading;
+        self.dirty = true;
+    }
+
+    /// Up and Down in a list of `rows` rows.
+    fn choose(&mut self, act: u16, rows: usize) {
+        if act & key::DOWN != 0 && self.sel + 1 < rows {
+            self.sel += 1;
+        }
+        if act & key::UP != 0 && self.sel > 0 {
+            self.sel -= 1;
+        }
+        if act != 0 {
+            self.note = None;
+            self.dirty = true;
+        }
+    }
+
+    fn bookmarks_keys(&mut self, act: u16) {
+        if act & (key::B | key::START) != 0 {
+            self.close();
+            return;
+        }
+        self.choose(act, 1 + self.bookmark_count);
+        if act & key::A != 0 {
+            if self.sel == 0 {
+                self.add_bookmark();
+            } else if let Some(b) = self.bookmarks[..self.bookmark_count].get(self.sel - 1) {
+                let line = b.line;
+                self.close();
+                self.jump(line);
+            }
+        }
+        if act & key::SELECT != 0 && self.sel > 0 && self.sel <= self.bookmark_count {
+            let i = self.sel - 1;
+            self.bookmarks.copy_within(i + 1..self.bookmark_count, i);
+            self.bookmark_count -= 1;
+            self.sel = self.sel.min(self.bookmark_count);
+            self.note = Some(b"Deleted");
+        }
+    }
+
+    fn add_bookmark(&mut self) {
+        let (top, n) = (self.top, self.bookmark_count);
+        if let Some(i) = self.bookmarks[..n].iter().position(|b| b.line == top) {
+            self.sel = i + 1;
+            self.note = Some(b"Already marked");
+            return;
+        }
+        if n == MAX_BOOKMARKS {
+            self.note = Some(b"Full: delete one first");
+            return;
+        }
+        let at = self.bookmarks[..n].iter().position(|b| b.line > top).unwrap_or(n);
+        let book = self.book;
+        let mark = Bookmark::new(top, self.text.line(&book, top));
+        self.bookmarks.copy_within(at..n, at + 1);
+        self.bookmarks[at] = mark;
+        self.bookmark_count += 1;
+        self.sel = at + 1;
+        self.note = Some(b"Added");
+    }
+
+    fn settings_keys(&mut self, act: u16) {
+        if act & (key::B | key::SELECT) != 0 {
+            self.close();
+            return;
+        }
+        self.choose(act, SETTINGS.len());
+        if act & (key::RIGHT | key::A) != 0 {
+            self.change_setting(true);
+        }
+        if act & key::LEFT != 0 {
+            self.change_setting(false);
+        }
+    }
+
+    fn change_setting(&mut self, forward: bool) {
+        match self.sel {
+            0 => {
+                let n = SCHEMES.len();
+                self.scheme = (self.scheme + if forward { 1 } else { n - 1 }) % n;
+            }
+            1 => {
+                self.bars = !self.bars;
+                self.go(self.top);
+            }
+            2 => self.change_mode(forward),
+            _ => self.skip_opening = !self.skip_opening,
+        }
+        self.dirty = true;
+    }
+
+    fn setting_value(&self, row: usize) -> &'static [u8] {
+        match row {
+            0 => SCHEME_NAMES[self.scheme % SCHEME_NAMES.len()],
+            1 if self.bars => b"Shown",
+            1 => b"Hidden",
+            2 => self.scroll.name(),
+            _ if self.skip_opening => b"Skip",
+            _ => b"Show",
+        }
+    }
+
     fn reading(&mut self, act: u16) {
+        if act & key::START != 0 {
+            self.open(Screen::Bookmarks);
+            return;
+        }
+        if act & key::SELECT != 0 {
+            self.open(Screen::Settings);
+            return;
+        }
         if act & key::L != 0 {
             self.bars = !self.bars;
             self.go(self.top);
@@ -300,10 +559,6 @@ impl<'a> Reader<'a> {
         if act & key::R != 0 {
             self.cursor_mode = !self.cursor_mode;
             self.cursor = 0;
-            self.dirty = true;
-        }
-        if act & key::SELECT != 0 {
-            self.scheme = (self.scheme + 1) % SCHEMES.len();
             self.dirty = true;
         }
         if act & key::B != 0 {
@@ -342,6 +597,8 @@ impl<'a> Reader<'a> {
             Screen::Splash(n) => self.draw_splash(n, f),
             Screen::Cover => self.draw_cover(f),
             Screen::Reading => self.draw_reading(f),
+            Screen::Bookmarks => self.draw_bookmarks(f),
+            Screen::Settings => self.draw_settings(f),
         }
     }
 
@@ -420,14 +677,9 @@ impl<'a> Reader<'a> {
         let bh = self.bar_height();
         let book = &self.book;
         // Top: title, and how far through the book.
-        f.fill(0, 0, SCREEN_W, bh, s.bar);
         let mut buf = [0u8; 12];
-        let count = book.line_count().max(1);
-        let percent = number(&mut buf, (u64::from(self.top) * 100 / u64::from(count)) as u32, b"%");
-        let pw = draw::width(book, percent);
-        draw::draw_text(book, percent, f, SCREEN_W - pw - 3, 1, s.bar_text);
-        let mut title = Frame { px: &mut *f.px, stride: f.stride, width: SCREEN_W - pw - 8, height: bh };
-        draw::draw_text(book, book.title(), &mut title, 3, 1, s.bar_text);
+        let percent = number(&mut buf, self.percent(self.top), b"%");
+        self.draw_bar(f, 0, book.title(), percent, s);
         // Bottom: scroll modes (or the cursor), and the line number.
         let y = SCREEN_H - bh;
         f.fill(0, y, SCREEN_W, bh, s.bar);
@@ -453,6 +705,110 @@ impl<'a> Reader<'a> {
         let lw = draw::width(book, line);
         draw::draw_text(book, line, f, SCREEN_W - lw - 3, y + 1, s.bar_text);
     }
+}
+
+impl Reader<'_> {
+    fn percent(&self, line: u32) -> u32 {
+        (u64::from(line) * 100 / u64::from(self.book.line_count().max(1))) as u32
+    }
+
+    /// A bar at `y`: `left` (cut short if need be) and `right`.
+    fn draw_bar(&self, f: &mut Frame, y: i32, left: &[u8], right: &[u8], s: &Scheme) {
+        let bh = self.bar_height();
+        let book = &self.book;
+        f.fill(0, y, SCREEN_W, bh, s.bar);
+        let rw = draw::width(book, right);
+        draw::draw_text(book, right, f, SCREEN_W - rw - 3, y + 1, s.bar_text);
+        let mut clip = Frame { px: &mut *f.px, stride: f.stride, width: SCREEN_W - rw - 8, height: y + bh };
+        draw::draw_text(book, left, &mut clip, 3, y + 1, s.bar_text);
+    }
+
+    /// The rows of a list between the bars: top y and how many fit.
+    fn list_area(&self, row_h: i32) -> (i32, usize) {
+        let bh = self.bar_height();
+        (bh, ((SCREEN_H - 2 * bh) / row_h).max(1) as usize)
+    }
+
+    /// Keep the chosen row of a list among the `rows` shown.
+    fn scroll_to_sel(&mut self, rows: usize) {
+        if self.sel < self.sel_top {
+            self.sel_top = self.sel;
+        } else if self.sel >= self.sel_top + rows {
+            self.sel_top = self.sel + 1 - rows;
+        }
+    }
+
+    fn draw_bookmarks(&mut self, f: &mut Frame) {
+        let s = self.scheme();
+        let lh = self.book.line_height() as i32;
+        let bh = self.bar_height();
+        let book = self.book;
+        let mut buf = [0u8; 12];
+        // MAX_BOOKMARKS is 20. (No slashes: some Makebook fonts draw '/'
+        // as a backslash.)
+        let count = number(&mut buf, self.bookmark_count as u32, b" of 20");
+        self.draw_bar(f, 0, b"Bookmarks", count, &s);
+        let (y0, rows) = self.list_area(lh);
+        self.scroll_to_sel(rows);
+        f.fill(0, y0, SCREEN_W, SCREEN_H - 2 * bh, s.paper);
+        for i in 0..rows {
+            let row = self.sel_top + i;
+            if row > self.bookmark_count {
+                break;
+            }
+            let y = y0 + i as i32 * lh;
+            let sc = if row == self.sel { highlight(&s) } else { s };
+            f.fill(0, y, SCREEN_W, lh, sc.paper);
+            let line = if row == 0 { self.top } else { self.bookmarks[row - 1].line };
+            let percent = number(&mut buf, self.percent(line), b"%");
+            let pw = draw::width(&book, percent);
+            draw::draw_text(&book, percent, f, SCREEN_W - pw - 3, y, sc.text);
+            let mut clip = Frame { px: &mut *f.px, stride: f.stride, width: SCREEN_W - pw - 12, height: SCREEN_H - bh };
+            if row == 0 {
+                draw::draw_text(&book, b"Add a bookmark here", &mut clip, 3, y, sc.text);
+            } else if self.bookmarks[row - 1].len == 0 {
+                draw::draw_text(&book, b"(picture)", &mut clip, 3, y, sc.text);
+            } else {
+                draw::draw_line(&book, self.bookmarks[row - 1].snippet(), &mut clip, 3, y, 0, lh, &sc, &mut []);
+            }
+        }
+        let hint: &[u8] = match self.note {
+            Some(n) => n,
+            None if self.sel == 0 => b"A: add   B: back",
+            None => b"A: go   Select: delete   B: back",
+        };
+        self.draw_bar(f, SCREEN_H - bh, hint, b"", &s);
+    }
+
+    fn draw_settings(&mut self, f: &mut Frame) {
+        let s = self.scheme();
+        let lh = self.book.line_height() as i32;
+        let bh = self.bar_height();
+        let book = self.book;
+        self.draw_bar(f, 0, b"Settings", b"", &s);
+        f.fill(0, bh, SCREEN_W, SCREEN_H - 2 * bh, s.paper);
+        let row_h = lh.min(16) + 6;
+        for (i, label) in SETTINGS.iter().enumerate() {
+            let y = bh + 4 + i as i32 * row_h;
+            let sc = if i == self.sel { highlight(&s) } else { s };
+            f.fill(0, y, SCREEN_W, row_h, sc.paper);
+            draw::draw_text(&book, label, f, 8, y + 3, sc.text);
+            let value = self.setting_value(i);
+            let vw = draw::width(&book, value);
+            let x = SCREEN_W - 18 - vw;
+            draw::draw_text(&book, value, f, x, y + 3, sc.text);
+            if i == self.sel {
+                draw::draw_text(&book, b"<", f, x - 4 - draw::width(&book, b"<"), y + 3, sc.text);
+                draw::draw_text(&book, b">", f, SCREEN_W - 14, y + 3, sc.text);
+            }
+        }
+        self.draw_bar(f, SCREEN_H - bh, b"Left, Right: change   B: back", b"", &s);
+    }
+}
+
+/// The colours of a list's chosen row.
+fn highlight(s: &Scheme) -> Scheme {
+    Scheme { text: s.bar_text, paper: s.bar, link: s.bar_text, ..*s }
 }
 
 /// `n` in decimal followed by `suffix`, in `buf`.

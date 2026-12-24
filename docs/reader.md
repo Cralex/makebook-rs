@@ -14,14 +14,29 @@ it. Books are built on it unless Makebook's `book.gba` is given with
 | B | go back from a link | go back from a link |
 | L | info bars on and off | |
 | R | cursor mode on and off | cursor mode off |
-| Select | next colour scheme | next colour scheme |
+| Start | bookmarks | bookmarks |
+| Select | settings | settings |
 
 Up and Down repeat while held. Chap and Vol appear only in books with
 chapters (`~c`) or volumes (`~v`). The book shows its splash screens, then
-its cover (title and author): any button moves on. The reader saves the
-position, scroll setting, colour scheme and bars in the cartridge's SRAM
-about 1.5 seconds after they change, and takes them back when the same
-book starts again.
+its cover (title and author): any button moves on.
+
+**Bookmarks** (Start) lists up to 20 places in the book, in order, each
+with the start of its line and how far through the book it is. The first
+row adds one where you are. A goes to a bookmark (B in the text then comes
+back), Select deletes it, and B or Start closes the list.
+
+**Settings** (Select): colour scheme (ink, white on black, sepia, night),
+info bars, the scroll setting, and whether to show the opening screens
+(splash screens and cover) or go straight to the text. Up and Down choose,
+Left and Right (or A) change, and B or Select closes.
+
+The reader saves the position, bookmarks and settings in the cartridge's
+SRAM about 1.5 seconds after they change, and takes them back when the same
+book starts again. The save is 992 bytes at the start of SRAM: `MBR2`, a
+hash of the book's line count and title, the top line, the settings, and
+the bookmarks (each its line and the first 43 bytes of its text). Saves
+from the first version (`MBR1`, 16 bytes) still load.
 
 ## Code
 
@@ -67,6 +82,6 @@ these additions:
 ## Not yet
 
 - Music: songs are left out of books built on this reader, with a warning.
-- Bookmarks, the index (`~i`) and a settings screen.
+- The index (`~i`).
 - The GB reader.
 - Fonts of its own: books still need a font, such as one from Makebook.

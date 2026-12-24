@@ -56,6 +56,9 @@ pub const SCHEMES: [Scheme; 4] = [
     Scheme { text: rgb(200, 136, 40), paper: rgb(0, 0, 0), link: rgb(232, 184, 96), bar_text: rgb(0, 0, 0), bar: rgb(120, 80, 24) },
 ];
 
+/// The schemes' names, for the settings screen.
+pub const SCHEME_NAMES: [&[u8]; 4] = [b"Ink", b"White on black", b"Sepia", b"Night"];
+
 /// One item of a stored line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
