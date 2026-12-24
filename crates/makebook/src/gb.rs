@@ -24,8 +24,7 @@ const BANK_ROOM: usize = 200;
 /// Glyph bytes per font bank (496 records); 16 zero bytes follow.
 const FONT_BANK_BYTES: usize = 0x3FF0;
 
-/// The GB's line limits: Makebook 2.3b's GB values for the word cutter
-/// (159, 150) and the wrap limit two below the screen width, as on the GBA.
+/// The GB's line limits, from the screen width as on the GBA.
 pub(crate) const GB_SCREEN: Screen = Screen { width: 160, wrap: 158, cut: 159, hyphen_from: 150 };
 
 /// One sector record.

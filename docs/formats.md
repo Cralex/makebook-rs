@@ -181,15 +181,20 @@ edited source or the compressor bug below).
   x ≤ the limit with it, so a wrapped line ends with a space or with the
   word that filled it. Within a wrapped link, the link-start code is
   repeated at the start of each continuation line.
-- **Long words.** Makebook's word reader (`GetWord`, as in the 2.3b source)
-  cuts a word while measuring it, whatever the line position: it takes a
+- **Long words.** Makebook's word reader (`GetWord`; 4.92b's at 0x4179fa)
+  cuts a word while measuring it, whatever the line position. It takes a
   character while (width so far, counting the character) + (the
-  character's width again) < 239. Once the width so far reaches 230 (only
-  known to be 229–233), it takes the character and, if another character
-  of the word follows, a hyphen, but counts the next character's width in
-  place of the hyphen's. The pieces are then laid out as separate words,
-  with their uncounted hyphen: Makebook believes a line ending `…import-`
-  ends 6 px before it really does, and keeps a space after it.
+  character's width again) < screen width − 1 (239). Once the width so far
+  reaches screen width − 10 (230), it takes the character and, if another
+  character of the word follows, a hyphen. It then counts the hyphen's
+  width in place of the next character's. At the end, the reader takes
+  off the width of the character that stopped it, as it always does, even
+  though in this case that width was never added. The pieces are then laid
+  out as separate words. (2.3b's `GetWord` counted the next character in
+  place of the hyphen; the result differs only when the two widths do.)
+  A character taken this way is stored as its low byte, sign-extended: ”
+  (U+201D) becomes U+001D, a glyph of its own, and U+0080–U+00FF would
+  become U+FF80–U+FFFF.
 - **Pictures** (`~b{file}`). A picture starts on a new line, ending the
   line before it if that has text (spaces alone make no line). After a
   picture, the rest of the paragraph starts a new, unindented line. If the
@@ -365,10 +370,9 @@ A song that can't be read or converted is left out with "Error in file
 
 ## GB book ROMs
 
-Verified by rebuilding 14 of the 18 Makebook 4.92 GB books in the corpus
-byte for byte, apart from the stale bytes noted below. Three of the other
-four have sources edited after they were built; the fourth is a wrapping
-case described under "Layout". (The 2.3b engine, `book.asm`, is an older
+Verified by rebuilding 17 of the 20 Makebook 4.92 GB books in the corpus
+byte for byte, apart from the stale bytes noted below. The other three
+have sources edited after they were built. (The 2.3b engine, `book.asm`, is an older
 64 KB MBC1 format, not covered here.)
 
 ### Overall layout
@@ -465,16 +469,11 @@ bytes (496 records) fill a bank, followed by 16 zero bytes. There are
 As on the GBA (see "Layout" above), with the GB's sizes: a 160 px screen,
 words wrapping at x ≤ 158 (159 on an indented first line), and the word
 cutter taking characters while the width counted twice is under 159, with
-hyphens from 150. A character taken in the hyphen zone is stored as one
-byte (`(char) c` in 2.3b's `GetWord`), so one above U+00FF becomes its low
-byte: ” (U+201D) becomes U+001D, a glyph of its own. This happens on the
-GBA too. Link, song and target markup and `~t` are left out.
+hyphens from 150. Link, song and target markup and `~t` are left out.
 
-One case isn't reproduced: in Narnia, Makebook keeps the cut piece
-`“OH-MY-FATHER-AND--` on its paragraph's indented first line (169 px
-wide), where in six other cases the cut piece wraps and leaves an
-indent-only line. That one is the only case where the character taken in
-the hyphen zone is itself a hyphen.
+The word reader's widths make some pieces look narrower than they are.
+In Narnia, `“OH-MY-FATHER-AND--` is 169 px wide but counts as 146, so it
+fits on an indented first line (13 + 146 ≤ 159).
 
 ### Pictures
 

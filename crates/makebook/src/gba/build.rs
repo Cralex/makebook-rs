@@ -28,9 +28,8 @@ pub(crate) struct Screen {
     pub hyphen_from: u32,
 }
 
-/// The GBA's limits. The hyphen limit is only known to be in 229..=233;
-/// 230 keeps the distance below the cut limit of Makebook 2.3b's GB values
-/// (159 and 150).
+/// The GBA's limits. Makebook 4.92b's word reader cuts at the screen width
+/// − 1 and hyphenates from the screen width − 10.
 pub(crate) const GBA_SCREEN: Screen = Screen { width: 240, wrap: 238, cut: 239, hyphen_from: 230 };
 /// How far past the wrap limit a wrapped line's trailing space may reach
 /// and still be kept. (Being confirmed against sample books.)
@@ -649,13 +648,14 @@ impl Layout<'_> {
         Ok(())
     }
 
-    /// Cut a word as Makebook's word reader does (`GetWord` in Makebook
-    /// 2.3b, with the GBA's limits): a character is taken while the width
-    /// so far, counting it, plus its width again is under `CUT_LIMIT`; from
-    /// `HYPHEN_FROM` on, the character is taken and, if another follows, a
-    /// hyphen too, whose width is not counted (the next character's width is
-    /// counted in its place). `followed_by_space`: the reader's terminator is
-    /// a space, whose width it subtracts at the end.
+    /// Cut a word as Makebook 4.92b's word reader does (`GetWord`, at
+    /// 0x4179fa): a character is taken while the width so far, counting it,
+    /// plus its width again is under `screen.cut`; from `screen.hyphen_from`
+    /// on, the character is taken and, if another follows, a hyphen too,
+    /// whose width is counted in place of the next character's.
+    /// `followed_by_space`: the reader's terminator is a space. The width of
+    /// the terminator, or of the character that stopped the reader, is
+    /// subtracted at the end.
     fn cut(&self, word: Word, followed_by_space: bool) -> Vec<Word> {
         let n_chars = word.items.iter().filter(|i| matches!(i, Item::Char(_))).count();
         if word.width + 2 * 16 < self.screen.cut || n_chars == 0 {
@@ -688,18 +688,24 @@ impl Layout<'_> {
                 copied = upto;
                 let next_w = next.map_or(end_width, |n| char_width(&items[n]).unwrap());
                 if s >= self.screen.hyphen_from {
-                    // Here Makebook stores the character as a single byte
-                    // (`(char) c` in 2.3b's GetWord), so one above U+00FF
-                    // becomes its low byte: ” (U+201D) turns into U+001D.
+                    // Here Makebook stores the character's low byte, sign
+                    // extended (`movsx` in 4.92b; `(char) c` in 2.3b): ”
+                    // (U+201D) turns into U+001D, and a character from
+                    // U+0080 to U+00FF into U+FF80–U+FFFF.
                     let at = piece.items.len() - (upto - c);
                     if let Item::Char(ch) = piece.items[at] {
-                        if u32::from(ch) > 0xFF {
-                            piece.items[at] = Item::Char(char::from(u32::from(ch) as u8));
+                        let low = u32::from(ch) & 0xFF;
+                        let stored = if low >= 0x80 { 0xFF00 | low } else { low };
+                        if stored != u32::from(ch) {
+                            piece.items[at] = Item::Char(char::from_u32(stored).unwrap_or(ch));
                         }
                     }
+                    // A hyphen follows if the word goes on, and its width is
+                    // counted in place of the next character's (which is
+                    // still taken off at the end, as in the other branch).
                     if next.is_some() {
                         piece.items.insert(piece.items.len() - (upto - c - 1), Item::Char('-'));
-                        s += next_w;
+                        s += self.width('-');
                     }
                 } else {
                     s += next_w;
