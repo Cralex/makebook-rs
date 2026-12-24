@@ -402,7 +402,7 @@ have sources edited after they were built. (The 2.3b engine, `book.asm`, is an o
 | 0x153–0x154 | first text bank (8), u16 LE |
 | 0x155–0x156 | first glyph bank, u16 LE |
 | 0x157–0x15A | `01 00 02 00` |
-| 0x15B | "Splash Count", 0–9 (default 3) |
+| 0x15B | "Splash Count" (3; the dialog's box is disabled for GB books) |
 | 0x15C–0x15F | number of text lines (not counting the title rows), u32 LE |
 
 Makebook's dialog has no other GB settings that change the book: "Round
@@ -495,9 +495,16 @@ is a line starting `01 x`, with x centering the tiles (0 for the 160 px
 wide pictures in the samples). Lines around the picture follow the GBA's
 rules, so the text after it continues unindented.
 
-A JPEG in a GB book becomes two empty, indented lines (`01 0D`). The text
+Makebook opens a GB picture by its name as written, relative to Windows'
+current folder (often the text file's folder, but not always), and reads
+only the first 4 KB of it: enough for 201 rows of a 160-pixel-wide
+picture. Our builder looks for pictures next to the text file.
+
+In place of any other picture, a JPEG of any size or a file it can't open,
+Makebook shows a message ("can't use JPGs with original Gameboy", "can't
+open bitmap file …") and puts two empty, indented lines (`01 0D`). The text
 after it is indented, as at a paragraph start, and so is the empty line
-that closes its paragraph. This was seen for one 96×96 JPEG.
+that closes its paragraph.
 
 ## Markup
 

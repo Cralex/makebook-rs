@@ -75,7 +75,7 @@ struct BuildArgs {
     /// Hebrew, Icons, ...) or its number
     #[arg(long, default_value = "English")]
     scroll_language: String,
-    /// GB "Splash Count" (0-9)
+    /// GB "Splash Count" (0-9; Makebook always writes 3)
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(0..=9))]
     splash_count: u8,
     /// GB cartridge type byte (standard header code) [default: 0x1B, MBC5 +

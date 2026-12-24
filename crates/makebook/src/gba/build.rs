@@ -538,18 +538,19 @@ impl Layout<'_> {
                     self.text(&segment, first || indent_next, false)?;
                 }
                 segment.clear();
-                if self.gb && !self.gb_picture(path)? {
-                    // A GB book takes only 1-bit BMPs. Makebook 4.92b puts
-                    // two empty, indented lines in place of a JPEG (seen for
-                    // a 96×96 one; whether the count depends on the picture
-                    // is unknown), and indents the text after it.
+                let unusable = if self.gb { self.gb_picture(path)? } else { None };
+                if let Some(why) = unusable {
+                    // A GB book takes only 1-bit BMPs. In place of any other
+                    // picture (a JPEG of any size, or a file it can't open),
+                    // Makebook 4.92b shows a message and puts two empty,
+                    // indented lines, and indents the text after it.
                     for _ in 0..2 {
                         self.lines.push(vec![0x01, self.indent]);
                     }
                     indent_next = true;
-                    let w = "JPEG pictures are left out of GB books, as blank lines: use 1-bit BMPs";
-                    if !self.warnings.iter().any(|x| x == w) {
-                        self.warnings.push(w.into());
+                    let w = format!("{why}; left out as blank lines");
+                    if !self.warnings.contains(&w) {
+                        self.warnings.push(w);
                     }
                 } else if !self.gb {
                     self.picture(path)?;
@@ -584,21 +585,31 @@ impl Layout<'_> {
     /// Lay out a GB picture as glyphs: the 1-bit BMP is cut into tiles 16
     /// pixels wide and a line high, each a glyph of its own, with the bits
     /// copied as they are (palette ignored, so a 1 bit is drawn dark). One
-    /// line of tiles per text line, starting `01 x`. False if the file isn't
-    /// a BMP.
-    fn gb_picture(&mut self, path: &str) -> Result<bool, Error> {
+    /// line of tiles per text line, starting `01 x`. Returns why, if the
+    /// picture can't be used.
+    fn gb_picture(&mut self, path: &str) -> Result<Option<String>, Error> {
         let full = self.base_dir.join(path);
-        let d = std::fs::read(&full).map_err(|e| Error::Format(format!("can't read picture {}: {e}", full.display())))?;
+        let d = match std::fs::read(&full) {
+            Ok(d) => d,
+            Err(e) => return Ok(Some(format!("can't read picture {}: {e}", full.display()))),
+        };
         if !d.starts_with(b"BM") {
-            return Ok(false);
+            return Ok(Some(format!("{}: a GB book takes only 1-bit BMPs, not JPEGs", full.display())));
         }
+        if d.len() > 0x1000 {
+            self.warnings.push(format!(
+                "{} is over 4 KB; Makebook reads only the first 4 KB of a GB picture, so its books would differ",
+                full.display()
+            ));
+        }
+        let unusable = || Ok(Some(format!("{}: a GB book takes only uncompressed 1-bit BMPs", full.display())));
         let bad = || Error::Unsupported(format!("{}: a GB book takes only uncompressed 1-bit BMPs", full.display()));
         let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
         let data_at = u32_at(10).ok_or_else(bad)? as usize;
         let width = u32_at(18).ok_or_else(bad)? as i32;
         let height = u32_at(22).ok_or_else(bad)? as i32;
         if d.get(28..30) != Some(&[1, 0]) || u32_at(30) != Some(0) || width <= 0 || height == 0 {
-            return Err(bad());
+            return unusable();
         }
         let (w, h) = (width as usize, height.unsigned_abs() as usize);
         if w > self.screen.width as usize {
@@ -634,7 +645,7 @@ impl Layout<'_> {
             }
             self.lines.push(line);
         }
-        Ok(true)
+        Ok(None)
     }
 
     fn picture(&mut self, path: &str) -> Result<(), Error> {
