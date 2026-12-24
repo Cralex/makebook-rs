@@ -17,8 +17,11 @@ Early work. What works today:
 - Building GBA books from text, with the reader engine template from your
   own copy of Makebook 4.92b: markup (volumes, index, links and targets,
   JPEG and BMP pictures, songs), Makebook's layout and its text
-  compression. Books rebuild byte for byte the same as Makebook's, apart
-  from the registration fields.
+  compression (or none, with `--no-compress`). Books rebuild byte for byte
+  the same as Makebook's, apart from the registration fields. One
+  difference: Makebook sometimes writes a compressed block the reader
+  can't decode, which shows as garbled text. We store such a block
+  uncompressed instead.
 - Songs: MIDI files converted as Makebook converts them, for play links
   (`~p`) and splash, cover and background music (`~ms`, `~mc`, `~mt`).
   Books with songs also need `midiinst.dat` from your copy of Makebook.
@@ -36,18 +39,16 @@ Early work. What works today:
 
 Planned:
 
-1. Checking the remaining corners against Makebook, such as pictures in CJK
-   text.
-2. A graphical editor with a font editor, and import from bitmap, HTML, RTF
+1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-3. New, freely licensed GB and GBA reader engines, so no original files are
+2. New, freely licensed GB and GBA reader engines, so no original files are
    needed.
-4. An option to convert songs without Makebook's MIDI bugs (tempo changes
+3. An option to convert songs without Makebook's MIDI bugs (tempo changes
    misread, System Exclusive skipped from the wrong place and its data bytes
    read as delays, 32-bit overflow on
    long gaps, missing zero groups in long delta times; see
    `docs/formats.md`), keeping the compatible conversion as the default.
-5. Accept more picture files than Makebook does (GB pictures of any width or
+4. Accept more picture files than Makebook does (GB pictures of any width or
    height, other BMP types, converting colour to 1 bit), as an option beside
    Makebook's checks.
 

@@ -158,11 +158,17 @@ impl Layout<'_> {
         line.extend(st.carry.drain(..).map(Piece::Char));
         width += std::mem::take(&mut st.carry_width);
 
-        // Newlines beyond those that end a paragraph: empty lines.
-        if reduce && st.pending >= 2 || !reduce && st.pending > 0 {
-            st.pending = if reduce && st.pending == 2 { 0 } else { st.pending - 1 };
+        // Newlines beyond those that end a paragraph: empty lines. With
+        // one newline a paragraph, each is an empty paragraph, indented.
+        if reduce && st.pending >= 2 {
+            st.pending = if st.pending == 2 { 0 } else { st.pending - 1 };
             st.new_paragraph = true;
             return Ok(Made::Line(Vec::new()));
+        }
+        if !reduce && st.pending > 0 {
+            st.pending -= 1;
+            st.new_paragraph = true;
+            return Ok(Made::Line(line));
         }
 
         let limit = self.screen.width - 1;

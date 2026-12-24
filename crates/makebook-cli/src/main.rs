@@ -76,6 +76,10 @@ struct BuildArgs {
     /// Don't pad a GBA ROM to a power-of-two size
     #[arg(long)]
     no_pad: bool,
+    /// Don't compress a GBA book's text (Makebook's "Compress text"
+    /// unchecked)
+    #[arg(long)]
+    no_compress: bool,
     /// Center the title and author lines with leading spaces, as
     /// Makebook's "Centralise Title" button does
     #[arg(long)]
@@ -251,6 +255,7 @@ fn main() -> Result<()> {
                 user_name: a.user_name,
                 newlines_per_paragraph: usize::from(a.newlines),
                 pad_to_power_of_two: !a.no_pad,
+                compress_text: !a.no_compress,
                 base_dir: a.input.parent().map(PathBuf::from).unwrap_or_default(),
                 instruments,
                 ..Default::default()

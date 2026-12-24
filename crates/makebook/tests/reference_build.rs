@@ -33,14 +33,16 @@ fn label(r: &[u8], at: usize, glyphs: &[char]) -> String {
 /// Rebuild `book` from `source` with the settings recorded in it. Returns
 /// a description of the first difference, if any.
 fn rebuild(template: &[u8], fonts: &[&Font], source: &Path, book: &Path) -> Result<(), String> {
-    // Settings the book doesn't record: the font (of the book's height) and
-    // the code page. Report the difference found furthest into the book.
+    // Settings the book doesn't record: the font (of the book's height),
+    // the code page and the newlines that end a paragraph. Report the difference found furthest into the book.
     let mut best: Option<String> = None;
     for cp in code_pages(source) {
         for font in fonts {
-            match rebuild_with(template, font, source, book, cp) {
-                Ok(()) => return Ok(()),
-                Err(e) => best = Some(match best { Some(b) => furthest(b, e), None => e }),
+            for npp in [2, 1] {
+                match rebuild_with(template, font, source, book, npp, cp) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => best = Some(match best { Some(b) => furthest(b, e), None => e }),
+                }
             }
         }
     }
@@ -75,11 +77,17 @@ fn furthest(a: String, b: String) -> String {
     if rank(&b) > rank(&a) { b } else { a }
 }
 
-fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_page: Option<u16>) -> Result<(), String> {
+fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, npp: usize, code_page: Option<u16>) -> Result<(), String> {
     let orig = std::fs::read(book).unwrap();
     let name = &orig[0x100A0..0x100C0];
     let name_len = name.iter().position(|&b| b == 0).unwrap_or(0);
-    let theirs = Book::new(&orig).and_then(|b| b.lines()).map_err(|e| e.to_string())?;
+    // A book whose text Makebook's compressor garbled (see
+    // `compress::build_tree`) can't be read back: compare its bytes only.
+    let theirs = match Book::new(&orig).and_then(|b| b.lines()) {
+        Ok(lines) => Some(lines),
+        Err(makebook::Error::Format(e)) if e.contains("refers before its start") => None,
+        Err(e) => return Err(e.to_string()),
+    };
     // Anything after the first −1 in the `~c` line and volume tables is left
     // over from earlier books in Makebook's session; copy it.
     let field = |o: usize| u32::from_le_bytes(orig[0x10000 + o..0x10004 + o].try_into().unwrap()) as usize;
@@ -98,8 +106,10 @@ fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_p
         pad_to_power_of_two: orig.len().is_power_of_two(),
         base_dir: source.parent().unwrap().to_owned(),
         code_page: code_page.unwrap_or(1252),
-        indent: book_indent(theirs.iter().map(|l| &l[..]), code_page).unwrap_or_else(|| makebook::codepage::default_indent(code_page.unwrap_or(1252), font.height)),
+        indent: book_indent(theirs.iter().flatten().map(|l| &l[..]), code_page).unwrap_or_else(|| makebook::codepage::default_indent(code_page.unwrap_or(1252), font.height)),
         instruments: std::fs::read(root().join("makebook-4.92b/midiinst.dat")).ok(),
+        keep_unreadable_blocks: true,
+        newlines_per_paragraph: npp,
         ..Default::default()
     };
     let raw = std::fs::read(source).unwrap();
@@ -115,6 +125,7 @@ fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_p
         opts.author = label(&orig, 0x10200, &built.glyphs);
         built = build::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
     }
+    let theirs = theirs.unwrap_or_else(|| built.lines.clone());
     if let Some(n) = built.lines.iter().zip(&theirs).position(|(a, b)| a != b) {
         if std::env::var_os("MB_DEBUG").is_some() { eprintln!("{}:{n}\nours   {:02x?}\ntheirs {:02x?}", book.display(), built.lines[n], theirs[n]); }
         return Err(format!("line {n} differs"));
@@ -126,8 +137,13 @@ fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_p
         return Err(format!("size {:#x}, Makebook's is {:#x}", built.rom.len(), orig.len()));
     }
     let registration = |i: usize| (0x10004..0x10008).contains(&i) || (0x1006C..0x1007C).contains(&i);
-    match (0..orig.len()).find(|&i| built.rom[i] != orig[i] && !registration(i)) {
-        Some(i) => Err(format!("byte {i:#x} differs")),
+    let differs = |rom: &[u8]| (0..orig.len()).find(|&i| rom.get(i) != Some(&orig[i]) && !registration(i));
+    let Some(i) = differs(&built.rom) else { return Ok(()) };
+    // The book may have been made with "Compress text" unchecked.
+    opts.compress_text = false;
+    let plain = build::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
+    match differs(&plain.rom) {
+        Some(_) => Err(format!("byte {i:#x} differs")),
         None => Ok(()),
     }
 }

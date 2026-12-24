@@ -369,4 +369,17 @@ mod tests {
         // correct search would merge 1 and 0.
         assert_eq!(build_tree(&[2, 1, 3]).children[0], (1, 2));
     }
+
+    #[test]
+    fn tree_can_leave_out_a_symbol() {
+        // Distance frequencies of a small CJK block: 10 and 12 merge into
+        // a node of weight 2, which then replaces 8 (weight 4) as the
+        // lightest without 8 becoming the second: 8 is left out of the tree
+        // although the block uses it. Makebook writes such blocks anyway.
+        let mut f = [0u32; 30];
+        (f[8], f[10], f[12]) = (4, 1, 1);
+        let codes = codes(&build_tree(&f));
+        assert_eq!(codes[8].1, 0);
+        assert_eq!((codes[10].1, codes[12].1), (1, 1));
+    }
 }

@@ -201,6 +201,10 @@ edited source or the compressor bug below).
   picture, the rest of the paragraph starts a new, unindented line. If the
   paragraph then ends with newlines, that last line is written even if
   empty; at the end of the file, an empty last line is not written.
+  Makebook loads a GBA book's pictures while it reads the text. If one
+  can't be loaded (for example, a missing file), it reads that `~b{...}` as
+  a newline, after an error message. The same goes for CJK text.
+  Our builder does this too, with a warning.
 - **`~v`, `~i`, `~c` inside a paragraph.** At the start of a paragraph they
   are markers. Elsewhere they first end the line (as a paragraph end would,
   with a closing space, if the line has text), and the rest of the
@@ -288,13 +292,21 @@ and GBA, byte for byte.
   moved (so two come out swapped).
 - **Newlines.** One newline is nothing (no space). Two end a paragraph;
   each further newline adds an empty line (not an indent-only one). With
-  one newline a paragraph, every newline ends one, and each after the
-  first adds an empty line. There is no closing space.
+  one newline a paragraph, every newline ends one, so each further
+  newline is an empty paragraph: a line with only the indent. There is no
+  closing space.
 - **Markers and pictures** (`~v`, `~c`, `~i`, `~b`) and the end of the text
   first end the line if it has anything on it, the indent included: so
   `~c` at a paragraph's start leaves the indent alone on a line, and the
   heading goes on the next, unindented line. The marker applies to that
   next line.
+- **Pictures in GB books** don't work in Makebook 4.92b's CJK path. It
+  writes none of the picture's tiles, so the paragraph's text runs on past
+  it. Some paragraphs then end with as many empty lines as the picture has
+  rows. A picture that can't be used leaves nothing. After the build,
+  Makebook stops responding and has to be closed, leaving a copy of the
+  template as a `.tmp` file. We don't reproduce this. Our builder lays
+  out the picture's tiles as on the left-to-right path.
 - **Links** are written as on the left-to-right path, but a link that
   wraps doesn't repeat its start code on the next line.
 
@@ -340,16 +352,34 @@ divides every count by (largest count ÷ 255) + 1, integer division, keeping
 at least 1 for any symbol that occurs. Blocks hold at most 4,096 bytes of
 decompressed text.
 
-**Known Makebook 4.92b bug.** Its LZ77 match finder occasionally emits
-matches that point at the wrong text, sometimes even before the start of the
-block. The engine decodes these faithfully, so the reader shows garbled text
-(and, for references before the block, whatever is in RAM there). Seen in 3
-of the 1,124 blocks of a KJV Bible book, all in very repetitive passages
-(census lists in Numbers), and in books of a few consecutive pictures,
-whose lines (`01 xx 03 pp pp ss`) are very repetitive: this is why the
-picture tests in "NOT working" fail (some don't even decode). Our encoder
-must not reproduce this; our decoder reports a match before the start of
-the block as an error.
+**Known Makebook 4.92b bugs.** Some of its blocks can't be read back.
+
+- **Symbols left out of the tree.** In the tree builder above, a merged
+  node that becomes the lightest doesn't demote the old lightest to second,
+  so a symbol the block uses can be left out of the tree. Makebook writes
+  it anyway, with a code of no bits (and then its extra bits), and the
+  engine decodes the rest of the block out of step. Example: distance
+  frequencies {8: 4, 10: 1, 12: 1}. 10 and 12 merge into a node of weight
+  2, which becomes the lightest; 8 is never merged. This needs a small
+  block with few matches. In the corpus it happens in 9 of 8,932 blocks:
+  all 7 picture tests in "NOT working" (a few pictures in a row make very
+  repetitive lines, `01 xx 03 pp pp ss`); a small Japanese test book; and a
+  font sample that has no matches, so it does no harm there.
+- **Three blocks of a KJV Bible book** (of 1,124), all in very repetitive
+  passages (census lists in Numbers), are garbled some way into the block.
+  They then refer to text before the block's start. Their trees are
+  complete, so the cause is something else, probably the match finder.
+  One other block of that book decodes, but Makebook's matches differ from
+  ours.
+
+The engine decodes all of these as written, so the reader shows garbled
+text, and for references before the block, whatever is in RAM there. Our
+encoder checks that each block decodes to its text. If it doesn't, the
+block is stored uncompressed (flags 0) instead. Our decoder reports a match
+before the block's start as an error.
+
+**"Compress text" unchecked** (our `--no-compress`): every block is stored
+uncompressed, with flags 0. The blocks are cut as for compressed text.
 
 ### Glyphs
 

@@ -65,6 +65,9 @@ pub struct Options {
     pub newlines_per_paragraph: usize,
     /// Pad the ROM with zeros to a power of two ("fix size").
     pub pad_to_power_of_two: bool,
+    /// Compress the text ("Compress text", on by default). Off, every
+    /// block is stored as it is.
+    pub compress_text: bool,
     /// Folder that picture and song paths in the text are relative to.
     pub base_dir: PathBuf,
     /// Makebook's `midiinst.dat` (instrument table and samples), added to
@@ -86,6 +89,11 @@ pub struct Options {
     /// The same for the `~c` line table (+0x48).
     #[doc(hidden)]
     pub heading_table_tail: Vec<u8>,
+    /// Keep compressed blocks the reader can't decode, as Makebook does,
+    /// instead of storing them uncompressed. Only for reproducing such
+    /// books in tests.
+    #[doc(hidden)]
+    pub keep_unreadable_blocks: bool,
 }
 
 impl Default for Options {
@@ -98,12 +106,14 @@ impl Default for Options {
             indent: 13,
             newlines_per_paragraph: 2,
             pad_to_power_of_two: true,
+            compress_text: true,
             base_dir: PathBuf::from("."),
             instruments: None,
             scroll_language: 0,
             code_page: 1252,
             volume_table_tail: Vec::new(),
             heading_table_tail: Vec::new(),
+            keep_unreadable_blocks: false,
         }
     }
 }
@@ -250,6 +260,38 @@ fn parse(text: &str, newlines_per_paragraph: usize) -> Vec<Paragraph> {
         paras.push(Paragraph { items, blank_after: 0, terminated: false });
     }
     paras
+}
+
+/// Makebook loads a GBA book's pictures as it reads the text, and reads a
+/// `~b{...}` it can't load as a newline (its loader, at 0x418d00, returns
+/// the newline code when it fails). Do the same, with a warning.
+fn unreadable_pictures_to_newlines(text: &str, base_dir: &std::path::Path, warnings: &mut Vec<String>) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '~' {
+            if let Some((item, end)) = tag_at(&chars, i) {
+                if let Item::Picture(name) = &item {
+                    if let Err(e) = load_picture(&base_dir.join(name)) {
+                        let w = format!("{e}; Makebook reads it as a newline");
+                        if !warnings.contains(&w) {
+                            warnings.push(w);
+                        }
+                        out.push('\n');
+                        i = end;
+                        continue;
+                    }
+                }
+                out.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 /// A picture prepared for the book.
@@ -1051,6 +1093,13 @@ pub(crate) fn lay_out<'a>(
         warnings: Vec::new(),
         base_dir: base_dir.to_owned(),
     };
+    let replaced;
+    let source = if gb {
+        source
+    } else {
+        replaced = unreadable_pictures_to_newlines(source, base_dir, &mut layout.warnings);
+        replaced.as_str()
+    };
     if matches!(code_page, 932 | 936 | 949 | 950) {
         layout.cjk(source, newlines_per_paragraph)?;
         return Ok(layout);
@@ -1135,8 +1184,15 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     let compressed: Vec<(Vec<u8>, bool)> = blocks
         .iter()
         .map(|(_, _, raw)| {
+            if !opts.compress_text {
+                return (raw.clone(), false);
+            }
             let packed = compress(raw);
-            if packed.len() < raw.len() { (packed, true) } else { (raw.clone(), false) }
+            // The reader's tree builder can leave a symbol out of the tree
+            // (see `compress::build_tree`); Makebook writes such blocks
+            // anyway, and the reader garbles them. Store those as they are.
+            let readable = opts.keep_unreadable_blocks || super::compress::decompress(&packed).is_ok_and(|d| d == *raw);
+            if readable && packed.len() < raw.len() { (packed, true) } else { (raw.clone(), false) }
         })
         .collect();
     { let a = addr(&rom); put(&mut rom, 0x44, a); }
