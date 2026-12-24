@@ -485,15 +485,19 @@ fits on an indented first line (13 + 146 ≤ 159).
 
 ### Pictures
 
-The GB reader takes only uncompressed 1-bit BMPs (`~b{file}`). The picture
-is cut into tiles 16 pixels wide and one line (the font height) high. Each
-tile becomes a glyph of its own, numbered like a character (`80 nn`).
-Tiles are never shared, even blank ones. A tile's record is width 16 and
-then its rows, two bytes a row, with the BMP's bits copied as they are:
-the palette is ignored, so a 1 bit is drawn dark. Rows the tile doesn't fill are zero. Each row of tiles
-is a line starting `01 x`, with x centering the tiles (0 for the 160 px
-wide pictures in the samples). Lines around the picture follow the GBA's
-rules, so the text after it continues unindented.
+The GB reader takes only BMPs (`~b{file}`). Makebook checks that a GB
+picture has the usual 40-byte BMP header, 1 bit per pixel, a width of
+exactly 160 pixels ("BMP is not 160 wide") and a height that is a whole
+number of lines (the line height, as in header 0x152).
+
+The picture is cut into tiles 16 pixels wide and one line high, ten
+across. Each tile becomes a glyph of its own, numbered like a character
+(`80 nn`). Tiles are never shared, even blank ones. A tile's record is
+width 16 and then its rows, two bytes a row, with the BMP's bits copied as
+they are: the palette is ignored, so a 1 bit is drawn dark. Rows past the
+line height are zero. Each row of tiles is a line starting `01 00`. Lines
+around the picture follow the GBA's rules, so the text after it continues
+unindented.
 
 Makebook opens a GB picture by its name as written, relative to Windows'
 current folder (often the text file's folder, but not always), and reads

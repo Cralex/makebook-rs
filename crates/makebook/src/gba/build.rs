@@ -602,19 +602,28 @@ impl Layout<'_> {
                 full.display()
             ));
         }
-        let unusable = || Ok(Some(format!("{}: a GB book takes only uncompressed 1-bit BMPs", full.display())));
-        let bad = || Error::Unsupported(format!("{}: a GB book takes only uncompressed 1-bit BMPs", full.display()));
+        // Makebook's checks (its loader at 0x418dd0): a 40-byte header, 1 bit
+        // a pixel, 160 pixels wide, and a whole number of lines high.
+        let unusable = |why: &str| Ok(Some(format!("{}: {why}", full.display())));
+        let bad = || Error::Format(format!("{}: the BMP is cut short", full.display()));
         let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
         let data_at = u32_at(10).ok_or_else(bad)? as usize;
         let width = u32_at(18).ok_or_else(bad)? as i32;
         let height = u32_at(22).ok_or_else(bad)? as i32;
-        if d.get(28..30) != Some(&[1, 0]) || u32_at(30) != Some(0) || width <= 0 || height == 0 {
-            return unusable();
+        let line_height = usize::from(self.font.height) + usize::from(self.font.reserved[0]);
+        if d.get(14..16) != Some(&[40, 0]) || u32_at(30) != Some(0) {
+            return unusable("not a BMP Makebook can read (it needs the usual 40-byte header, uncompressed)");
+        }
+        if d.get(28..30) != Some(&[1, 0]) {
+            return unusable("a GB book takes only 1-bit BMPs");
+        }
+        if width != 160 {
+            return unusable("the BMP is not 160 pixels wide");
+        }
+        if height == 0 || height.unsigned_abs() as usize % line_height != 0 {
+            return unusable(&format!("the BMP's height is not a multiple of the line height ({line_height})"));
         }
         let (w, h) = (width as usize, height.unsigned_abs() as usize);
-        if w > self.screen.width as usize {
-            return Err(Error::Format(format!("picture {} is wider than {} pixels", full.display(), self.screen.width)));
-        }
         let row_len = w.div_ceil(32) * 4;
         // Pixel row y, top first, as 16-bit tile columns (bits past the
         // width cleared).
@@ -627,7 +636,6 @@ impl Layout<'_> {
             }
             Some(r)
         };
-        let line_height = usize::from(self.font.height);
         let tiles_across = w.div_ceil(16);
         let x = ((self.screen.width as usize - tiles_across * 16) / 2) as u8;
         for strip in 0..h.div_ceil(line_height) {

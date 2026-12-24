@@ -4,10 +4,10 @@
 use makebook::gb::{build, Book, Options, BANK};
 use makebook::Font;
 
-/// An uncompressed 1-bit BMP, 32×24, bottom-up: the top row is
-/// `F0 0F AA 55`, the rest blank.
+/// An uncompressed 1-bit BMP, 160×24, bottom-up: the top row starts
+/// `F0 0F AA 55`, the rest is blank.
 fn bmp() -> Vec<u8> {
-    let (w, h, row_len) = (32u32, 24u32, 4usize);
+    let (w, h, row_len) = (160u32, 24u32, 20usize);
     let mut f = b"BM".to_vec();
     f.extend((62 + row_len as u32 * h).to_le_bytes());
     f.extend([0; 4]);
@@ -24,9 +24,22 @@ fn bmp() -> Vec<u8> {
     f.extend([0; 4]);
     f.extend([0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0]); // white, black
     for y in (0..h).rev() {
-        f.extend(if y == 0 { [0xF0, 0x0F, 0xAA, 0x55] } else { [0; 4] });
+        let mut row = [0u8; 20];
+        if y == 0 {
+            row[..4].copy_from_slice(&[0xF0, 0x0F, 0xAA, 0x55]);
+        }
+        f.extend(row);
     }
     f
+}
+
+/// A line of ten picture tiles numbered from `first`.
+fn tiles(first: u8) -> Vec<u8> {
+    let mut l = vec![0x01, 0x00];
+    for n in first..first + 10 {
+        l.extend([0x80, n]);
+    }
+    l
 }
 
 #[test]
@@ -56,6 +69,7 @@ fn chapters_volumes_and_a_picture() {
     let rom = &built.rom;
     let book = Book::new(rom).unwrap();
     let lines: Vec<Vec<u8>> = book.lines().unwrap().into_iter().map(|(_, l)| l).collect();
+    let (row1, row2) = (tiles(0), tiles(10));
     let expected: Vec<&[u8]> = vec![
         b"T",
         b"A",
@@ -63,9 +77,9 @@ fn chapters_volumes_and_a_picture() {
         b"\x01\x0dFirst para. ",
         b"One ",
         b"\x01\x0dText ",
-        // Two tiles across, centered at x = 64; tiles numbered 80 00…
-        &[0x01, 0x40, 0x80, 0x00, 0x80, 0x01],
-        &[0x01, 0x40, 0x80, 0x02, 0x80, 0x03],
+        // Ten tiles across from x = 0, numbered 80 00…
+        &row1,
+        &row2,
         b"after. ",
         b"Two ",
         b"\x01\x0dEnd. ",
@@ -105,4 +119,23 @@ fn centered_title() {
     // (160 − 4 × 6) / 6 / 2 = 11 spaces; text too wide gets none.
     assert_eq!(font.center("  Book ", 160), format!("{}Book", " ".repeat(11)));
     assert_eq!(font.center(&"x".repeat(30), 160), "x".repeat(30));
+}
+
+#[test]
+fn unusable_picture_is_a_placeholder() {
+    let dir = std::env::temp_dir().join(format!("makebook-gb-narrow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 160 wide but 24 high: not a multiple of a 16-pixel line.
+    std::fs::write(dir.join("p.bmp"), bmp()).unwrap();
+    let mut font = Font::new("test", 16);
+    for g in font.glyphs.iter_mut().take(0x80).skip(0x20) {
+        g.width = 6;
+    }
+    let opts = Options { base_dir: dir.clone(), ..Default::default() };
+    let built = build(&vec![0; 0x20000], &font, "A\n\n~b{p.bmp}\n\nB\n", &opts).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(built.warnings.len(), 1, "{:?}", built.warnings);
+    let lines: Vec<&[u8]> = built.lines.iter().map(|l| &l[..]).collect();
+    let expected: Vec<&[u8]> = vec![b"\x01\x0dA ", b"\x01\x0d", b"\x01\x0d", b"\x01\x0d", b"\x01\x0dB "];
+    assert_eq!(lines, expected);
 }
