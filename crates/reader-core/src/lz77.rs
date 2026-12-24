@@ -5,32 +5,14 @@
 //! byte, 1 a match of two bytes `LD DD` copying (L + 3) bytes from D + 1
 //! bytes back.
 
-/// Where decoded bytes go. Earlier output is read back for matches, so it
-/// can live anywhere, such as straight in a picture on screen.
-pub trait Output {
-    fn put(&mut self, i: usize, b: u8);
-    fn get(&self, i: usize) -> u8;
-}
-
-impl Output for [u8] {
-    fn put(&mut self, i: usize, b: u8) {
-        if let Some(o) = self.get_mut(i) {
-            *o = b;
-        }
-    }
-
-    fn get(&self, i: usize) -> u8 {
-        <[u8]>::get(self, i).copied().unwrap_or(0)
-    }
-}
-
-/// Decode `data` into `out`, returning the output length.
-pub fn decode<O: Output + ?Sized>(data: &[u8], out: &mut O) -> usize {
+/// Decode `data` into `out`, returning the output length. Output that
+/// doesn't fit in `out` is dropped.
+pub fn decode(data: &[u8], out: &mut [u8]) -> usize {
     let Some(h) = data.get(..4) else { return 0 };
     if h[0] != 0x10 {
         return 0;
     }
-    let len = u32::from_le_bytes([h[1], h[2], h[3], 0]) as usize;
+    let len = (u32::from_le_bytes([h[1], h[2], h[3], 0]) as usize).min(out.len());
     let mut p = 4;
     let mut n = 0;
     while n < len {
@@ -42,7 +24,7 @@ pub fn decode<O: Output + ?Sized>(data: &[u8], out: &mut O) -> usize {
             }
             if flags & (1 << bit) == 0 {
                 let Some(&b) = data.get(p) else { return n };
-                out.put(n, b);
+                out[n] = b;
                 p += 1;
                 n += 1;
             } else {
@@ -54,8 +36,7 @@ pub fn decode<O: Output + ?Sized>(data: &[u8], out: &mut O) -> usize {
                     return n;
                 }
                 for _ in 0..count.min(len - n) {
-                    let b = out.get(n - back);
-                    out.put(n, b);
+                    out[n] = out[n - back];
                     n += 1;
                 }
             }

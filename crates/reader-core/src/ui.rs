@@ -92,7 +92,7 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    /// A reader of `book`, keeping its text in `text` (about 25 KB).
+    /// A reader of `book`, keeping its text in `text` (about 100 KB).
     pub fn new(book: Book<'a>, text: &'a mut Text) -> Self {
         text.forget();
         Reader {
@@ -335,7 +335,9 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Draw the screen, which then needs no drawing until something changes.
     pub fn draw(&mut self, f: &mut Frame) {
+        self.dirty = false;
         match self.screen {
             Screen::Splash(n) => self.draw_splash(n, f),
             Screen::Cover => self.draw_cover(f),
@@ -343,21 +345,27 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn draw_splash(&self, n: u32, f: &mut Frame) {
+    fn draw_splash(&mut self, n: u32, f: &mut Frame) {
         f.fill(0, 0, SCREEN_W, SCREEN_H, 0);
         let Some(s) = self.book.splash(n) else { return };
-        let (w, h) = (s.width.min(SCREEN_W as u32) as i32, s.height.min(SCREEN_H as u32) as i32);
-        let (x0, y0) = ((SCREEN_W - w) / 2, (SCREEN_H - h) / 2);
-        let place = Place { w, h, x0, y0, width: s.width as usize, stride: f.stride };
-        if s.lz77 {
-            // Matches read the output back, so pixels cut off by the screen
-            // would be lost: splash screens are at most the screen's size.
-            lz77::decode(s.data, &mut OnScreen { place, px: &mut *f.px });
+        let width = s.width as usize;
+        let (w, h) = (width.min(SCREEN_W as usize), (s.height as usize).min(SCREEN_H as usize));
+        let (x0, y0) = ((SCREEN_W as usize - w) / 2, (SCREEN_H as usize - h) / 2);
+        // Unpacked into memory first: matches read earlier output back,
+        // which is slow from the screen and lost where the screen cuts the
+        // picture off.
+        let pixels: &[u8] = if s.lz77 {
+            let len = lz77::decode(s.data, self.text.picture());
+            &self.text.picture()[..len]
         } else {
-            for i in 0..(s.width * s.height) as usize {
-                if let (Some(o), Some(b)) = (place.at(2 * i), s.data.get(2 * i..2 * i + 2)) {
-                    f.px[o] = u16::from_le_bytes([b[0], b[1]]);
-                }
+            s.data
+        };
+        for y in 0..h {
+            let Some(row) = pixels.get(2 * y * width..) else { break };
+            let o = (y0 + y) * f.stride + x0;
+            let Some(out) = f.px.get_mut(o..o + w) else { break };
+            for (p, b) in out.iter_mut().zip(row.chunks_exact(2)) {
+                *p = u16::from_le_bytes([b[0], b[1]]);
             }
         }
     }
@@ -444,44 +452,6 @@ impl<'a> Reader<'a> {
         let line = number(&mut buf, self.top + 1, b"");
         let lw = draw::width(book, line);
         draw::draw_text(book, line, f, SCREEN_W - lw - 3, y + 1, s.bar_text);
-    }
-}
-
-/// Where a picture's bytes go on screen.
-#[derive(Clone, Copy)]
-struct Place {
-    w: i32,
-    h: i32,
-    x0: i32,
-    y0: i32,
-    width: usize,
-    stride: usize,
-}
-
-impl Place {
-    /// The screen pixel holding byte `i` of the picture.
-    fn at(&self, i: usize) -> Option<usize> {
-        let p = i / 2;
-        let (x, y) = ((p % self.width) as i32, (p / self.width) as i32);
-        (x < self.w && y < self.h).then(|| (self.y0 + y) as usize * self.stride + (self.x0 + x) as usize)
-    }
-}
-
-struct OnScreen<'f> {
-    place: Place,
-    px: &'f mut [u16],
-}
-
-impl lz77::Output for OnScreen<'_> {
-    fn put(&mut self, i: usize, b: u8) {
-        if let Some(o) = self.place.at(i) {
-            let v = self.px[o];
-            self.px[o] = if i % 2 == 0 { (v & 0xFF00) | u16::from(b) } else { (v & 0x00FF) | (u16::from(b) << 8) };
-        }
-    }
-
-    fn get(&self, i: usize) -> u8 {
-        self.place.at(i).map_or(0, |o| if i % 2 == 0 { self.px[o] as u8 } else { (self.px[o] >> 8) as u8 })
     }
 }
 

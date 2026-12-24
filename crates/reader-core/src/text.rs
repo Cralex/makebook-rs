@@ -7,7 +7,11 @@ use crate::decompress::{self, Scratch};
 /// bytes decompressed; this leaves room for other builders.
 pub const BLOCK_MAX: usize = 8192;
 
-/// The block in memory and where its lines start. All zeros is a valid
+/// Bytes of an unpacked splash screen: a full screen of 16-bit pixels.
+pub const PICTURE_MAX: usize = 240 * 160 * 2;
+
+/// The block in memory and where its lines start, and room to unpack a
+/// splash screen (they show before any text is read). All zeros is a valid
 /// `Text` holding nothing (the GBA reader keeps one in zeroed memory).
 #[repr(C)]
 pub struct Text {
@@ -19,6 +23,7 @@ pub struct Text {
     first_line: u32,
     lines: u32,
     scratch: Scratch,
+    picture: [u8; PICTURE_MAX],
 }
 
 impl Text {
@@ -30,7 +35,13 @@ impl Text {
             first_line: 0,
             lines: 0,
             scratch: Scratch::new(),
+            picture: [0; PICTURE_MAX],
         }
+    }
+
+    /// Room to unpack a picture into.
+    pub fn picture(&mut self) -> &mut [u8; PICTURE_MAX] {
+        &mut self.picture
     }
 
     /// Drop the block held (for another book).
