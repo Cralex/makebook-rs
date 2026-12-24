@@ -39,8 +39,15 @@ Early work. What works today:
   and both are worked out from the text. UTF-8 and UTF-16 are read as
   they are, and an older encoding is guessed. The layout (the "writing":
   western, hebrew, arabic, japanese, chinese or korean) comes from the
-  script most of the text is in. `--code-page` and `--writing` override
-  them; `--code-page` alone sets both, as in Makebook.
+  script most of each paragraph is in, so one book can mix them: an
+  English book quoting Hebrew, or a Japanese one with English notes.
+  `--code-page` and `--writing` override them and set one writing for the
+  whole book; `--code-page` alone sets both, as in Makebook.
+- Fallback fonts (`--fallback-font`, more than once to try several) for
+  characters the book's font lacks. The build lists any character no font
+  has, which would show as a blank. Makebook's own fonts fill characters
+  they lack with blank glyphs, so it never warned: Font_12, for example,
+  has no Arabic; of Makebook's fonts only Font_16 does.
 - Italics and bold, which Makebook doesn't have: `~*italic~/*` and
   `~**bold~/**`, and with `--markdown`, Markdown's `*italic*`, `_italic_`,
   `**bold**`, `__bold__` and `***both***` too (as in Markdown exports and

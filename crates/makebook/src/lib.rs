@@ -14,6 +14,7 @@ pub mod style;
 pub mod writing;
 
 pub use font::{Font, Glyph};
+pub use gba::build::Typesetting;
 pub use writing::Writing;
 
 /// Errors returned by this crate.

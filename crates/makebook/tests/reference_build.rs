@@ -41,7 +41,7 @@ fn rebuild(template: &[u8], fonts: &[&Font], source: &Path, book: &Path) -> Resu
     for (text, writing, detected) in readings(source) {
         for font in fonts {
             for npp in [2, 1] {
-                match rebuild_with(template, font, source, book, npp, &text, writing) {
+                match rebuild_with(template, font, source, book, npp, &text, writing, detected) {
                     Ok(()) => return Ok(detected),
                     Err(e) => best = Some(match best { Some(b) => furthest(b, e), None => e }),
                 }
@@ -55,7 +55,8 @@ fn rebuild(template: &[u8], fonts: &[&Font], source: &Path, book: &Path) -> Resu
 /// (the encoding guessed and the writing chosen from the text), then as
 /// UTF-8 or 1252, then in each code page that changes the layout (an
 /// ASCII text can be built with any of them, with different results). The
-/// flag marks the detected reading.
+/// flag marks the detected reading, which is laid out with the writing
+/// chosen paragraph by paragraph, as the command line does.
 fn readings(source: &Path) -> Vec<(String, Writing, bool)> {
     let raw = std::fs::read(source).unwrap();
     let (text, _) = codepage::decode_auto(&raw);
@@ -97,6 +98,7 @@ fn rebuild_with(
     npp: usize,
     text: &str,
     writing: Writing,
+    mixed_writing: bool,
 ) -> Result<(), String> {
     let orig = std::fs::read(book).unwrap();
     let name = &orig[0x100A0..0x100C0];
@@ -126,6 +128,7 @@ fn rebuild_with(
         pad_to_power_of_two: orig.len().is_power_of_two(),
         base_dir: source.parent().unwrap().to_owned(),
         writing,
+        typesetting: makebook::Typesetting { mixed_writing, ..Default::default() },
         indent: book_indent(theirs.iter().flatten().map(|l| &l[..]), writing).unwrap_or_else(|| writing.default_indent(font.height)),
         instruments: std::fs::read(root().join("makebook-4.92b/midiinst.dat")).ok(),
         keep_unreadable_blocks: true,

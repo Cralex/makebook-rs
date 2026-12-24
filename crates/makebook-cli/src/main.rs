@@ -40,10 +40,11 @@ struct BuildArgs {
     /// file is read as UTF-8 whatever this says [default: guessed]
     #[arg(long)]
     code_page: Option<u16>,
-    /// How to lay out the text: western, hebrew (right to left), arabic
-    /// (right to left, letters joined), japanese, chinese or korean (lines
-    /// broken at any character) [default: from the code page if given,
-    /// otherwise from the script most of the text is in]
+    /// How to lay out the whole text: western, hebrew (right to left),
+    /// arabic (right to left, letters joined), japanese, chinese or korean
+    /// (lines broken at any character) [default: from the code page if
+    /// given, as in Makebook; otherwise each paragraph from the script most
+    /// of it is in, and paragraphs with no letters from the whole text's]
     #[arg(long)]
     writing: Option<makebook::Writing>,
     /// Output ROM [default: the input with the extension .gb or .gba]
@@ -93,6 +94,10 @@ struct BuildArgs {
     /// slanting the regular glyph [default: all slanted]
     #[arg(long)]
     italic_font: Option<PathBuf>,
+    /// Font for characters --font leaves empty; give it more than once to
+    /// try several in order
+    #[arg(long)]
+    fallback_font: Vec<PathBuf>,
     /// Font for bold (`~**bold~/**`), likewise. Characters it lacks are
     /// drawn by thickening the regular glyph [default: all thickened]
     #[arg(long)]
@@ -234,7 +239,7 @@ fn main() -> Result<()> {
                 None => {
                     let (source, detected) = makebook::codepage::decode_auto(&raw);
                     let writing = a.writing.unwrap_or_else(|| makebook::Writing::detect(&source));
-                    eprintln!("read as {detected}, laid out as {writing} (--code-page and --writing change these)");
+                    eprintln!("read as {detected}, mostly {writing} (--code-page and --writing change these)");
                     (source, writing)
                 }
             };
@@ -242,10 +247,12 @@ fn main() -> Result<()> {
             let title = a.title.unwrap_or(stem);
             let scroll_language = scroll_language(&a.scroll_language)?;
             let gb = is_gb(&template);
-            let styles = makebook::style::Styles {
+            let typesetting = makebook::Typesetting {
+                fallback_fonts: a.fallback_font.iter().map(load).collect::<Result<_>>()?,
                 italic_font: a.italic_font.as_ref().map(load).transpose()?,
                 bold_font: a.bold_font.as_ref().map(load).transpose()?,
                 markdown: a.markdown,
+                mixed_writing: a.code_page.is_none() && a.writing.is_none(),
             };
             let indent = a.indent.unwrap_or_else(|| writing.default_indent(font.height));
             let (title_text, author_text) = if a.center_title {
@@ -271,7 +278,7 @@ fn main() -> Result<()> {
                     scroll_language,
                     splash_count: a.splash_count,
                     writing,
-                    styles,
+                    typesetting,
                     indent,
                     cart_type: a.cart_type.unwrap_or(defaults.cart_type),
                     ram_size: a.ram_size.unwrap_or(defaults.ram_size),
@@ -313,7 +320,7 @@ fn main() -> Result<()> {
                 author: author_text,
                 scroll_language,
                 writing,
-                styles,
+                typesetting,
                 indent,
                 user_name: a.user_name,
                 newlines_per_paragraph: usize::from(a.newlines),

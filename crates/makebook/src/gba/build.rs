@@ -12,7 +12,7 @@ use super::{ROM_BASE, TABLE};
 use crate::font::{Font, Glyph};
 use crate::midi::{self, Song};
 
-use crate::style::{self, Fonts, Styles};
+use crate::style::{self, Fonts};
 use crate::{Error, Writing};
 
 mod cjk;
@@ -78,9 +78,8 @@ pub struct Options {
     /// chosen when opening the text ([`Writing::from_code_page`]);
     /// [`Writing::detect`] chooses it from the text.
     pub writing: Writing,
-    /// Italic and bold glyphs and markup ([`crate::style`]); not in
-    /// Makebook.
-    pub styles: Styles,
+    /// What we add to Makebook's typesetting; the defaults leave it out.
+    pub typesetting: Typesetting,
     /// Language of the reader's scroll bar (field +0x10): see
     /// [`crate::gb::SCROLL_LANGUAGES`].
     pub scroll_language: u8,
@@ -115,7 +114,7 @@ impl Default for Options {
             instruments: None,
             scroll_language: 0,
             writing: Writing::Western,
-            styles: Styles::default(),
+            typesetting: Typesetting::default(),
             volume_table_tail: Vec::new(),
             heading_table_tail: Vec::new(),
             keep_unreadable_blocks: false,
@@ -270,6 +269,54 @@ fn parse(text: &str, newlines_per_paragraph: usize) -> Vec<Paragraph> {
         paras.push(Paragraph { items, blank_after: 0, terminated: false });
     }
     paras
+}
+
+/// Split text into runs of paragraphs of one writing, each paragraph's
+/// chosen from its letters (markup left out); paragraphs with no letters
+/// take `main`. A run keeps the newlines that end its last paragraph.
+fn writing_runs(text: &str, newlines_per_paragraph: usize, main: Writing) -> Vec<(String, Writing)> {
+    let text = text.replace("\r\n", "\n");
+    let chars: Vec<char> = text.chars().collect();
+    let npp = newlines_per_paragraph.max(1);
+    let mut runs: Vec<(String, Writing)> = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    let mut letters = String::new();
+    while i <= chars.len() {
+        let end_of_paragraph = if i == chars.len() {
+            Some(i)
+        } else if chars[i] == '\n' {
+            let run = chars[i..].iter().take_while(|&&c| c == '\n').count();
+            if run >= npp { Some(i + run) } else { None }
+        } else {
+            None
+        };
+        if let Some(end) = end_of_paragraph {
+            if end > start {
+                let writing = Writing::detect_letters(&letters).unwrap_or(main);
+                let para: String = chars[start..end].iter().collect();
+                match runs.last_mut() {
+                    Some((t, w)) if *w == writing => t.push_str(&para),
+                    _ => runs.push((para, writing)),
+                }
+            }
+            letters.clear();
+            start = end;
+            i = end.max(i + 1);
+            continue;
+        }
+        if chars[i] == '~' {
+            if let Some(end) = tag_end(&chars, i) {
+                i = end;
+                continue;
+            }
+        }
+        letters.push(chars[i]);
+        i += 1;
+    }
+    if runs.is_empty() {
+        runs.push((String::new(), main));
+    }
+    runs
 }
 
 /// Makebook loads a GBA book's pictures as it reads the text, and reads a
@@ -467,7 +514,7 @@ pub(crate) struct Layout<'a> {
     pub markers: Vec<(u32, Marker)>,
     font: &'a Font,
     /// Italic and bold fonts, if any.
-    styles: &'a Styles,
+    typesetting: &'a Typesetting,
     indent: u8,
     pub glyphs: Glyphs,
     pub lines: Vec<Vec<u8>>,
@@ -499,8 +546,33 @@ struct Word {
 }
 
 impl Layout<'_> {
+    /// Warn of characters no font has a glyph for (they show as blanks).
+    fn warn_missing_glyphs(&mut self) {
+        // (The fonts outlive the layout: copy the references, not `self`.)
+        let fonts = Fonts::new(self.font, self.typesetting);
+        let mut missing: Vec<char> = Vec::new();
+        for &c in &self.glyphs.extra {
+            let (c, _) = style::plain(drawn_as(c));
+            if c != TILE && fonts.base_glyph(c).is_none() && !missing.contains(&c) {
+                missing.push(c);
+            }
+        }
+        if !missing.is_empty() {
+            let list: Vec<String> = missing.iter().take(20).map(|c| format!("{:?} (U+{:04X})", c, u32::from(*c))).collect();
+            let more = if missing.len() > 20 { format!(" and {} more", missing.len() - 20) } else { String::new() };
+            self.warnings.push(format!("no font has {}{more}; they show as blanks (see --fallback-font)", list.join(", ")));
+        }
+        let taller: Vec<&str> = fonts.fallbacks.iter().filter(|f| f.height > self.font.height).map(|f| f.name.as_str()).collect();
+        if !taller.is_empty() {
+            self.warnings.push(format!(
+                "fallback font {} is taller than the book's font; its glyphs may run into the next line",
+                taller.join(", ")
+            ));
+        }
+    }
+
     fn fonts(&self) -> Fonts<'_> {
-        Fonts::new(self.font, self.styles)
+        Fonts::new(self.font, self.typesetting)
     }
 
     fn width(&self, c: char) -> u32 {
@@ -1059,6 +1131,26 @@ fn pascal(rom: &mut [u8], at: usize, bytes: &[u8]) {
     rom[at + 1..at + 1 + bytes.len()].copy_from_slice(bytes);
 }
 
+/// Typesetting beyond Makebook's, for GB and GBA books. The defaults are
+/// Makebook's: none of it.
+#[derive(Clone, Debug, Default)]
+pub struct Typesetting {
+    /// Fonts for characters the book's font leaves empty, tried in order.
+    pub fallback_fonts: Vec<Font>,
+    /// Italic glyphs, at the code points of the characters they draw.
+    /// Characters it leaves empty are drawn slanted ([`crate::style`]).
+    pub italic_font: Option<Font>,
+    /// Bold glyphs, likewise. Characters it leaves empty are thickened.
+    pub bold_font: Option<Font>,
+    /// Read Markdown's emphasis (`*italic*`, `**bold**` and the like).
+    pub markdown: bool,
+    /// Choose the writing of each paragraph from its letters, so a book
+    /// can mix scripts: an English book quoting a Hebrew paragraph, or a
+    /// Japanese one with English notes. Paragraphs with no letters (such
+    /// as headings of numbers) take [`Options::writing`].
+    pub mixed_writing: bool,
+}
+
 /// The result of building: the ROM and the engine lines, for inspection.
 pub struct Built {
     pub rom: Vec<u8>,
@@ -1082,7 +1174,7 @@ pub(crate) fn lay_out<'a>(
     screen: Screen,
     gb: bool,
     writing: Writing,
-    styles: &'a Styles,
+    typesetting: &'a Typesetting,
 ) -> Result<Layout<'a>, Error> {
     let mut layout = Layout {
         screen,
@@ -1090,7 +1182,7 @@ pub(crate) fn lay_out<'a>(
         gb,
         markers: Vec::new(),
         font,
-        styles,
+        typesetting,
         indent,
         glyphs: Glyphs::default(),
         lines: Vec::new(),
@@ -1109,7 +1201,7 @@ pub(crate) fn lay_out<'a>(
         warnings: Vec::new(),
         base_dir: base_dir.to_owned(),
     };
-    let styled = style::apply(source, styles.markdown, &layout.fonts());
+    let styled = style::apply(source, typesetting.markdown, &layout.fonts());
     let replaced;
     let source = if gb {
         styled.as_str()
@@ -1117,24 +1209,35 @@ pub(crate) fn lay_out<'a>(
         replaced = unreadable_pictures_to_newlines(&styled, base_dir, &mut layout.warnings);
         replaced.as_str()
     };
-    if writing.cjk() {
-        layout.cjk(source, newlines_per_paragraph)?;
-        return Ok(layout);
-    }
+    let runs = if typesetting.mixed_writing {
+        writing_runs(source, newlines_per_paragraph, writing)
+    } else {
+        vec![(source.to_owned(), writing)]
+    };
     let mut dropped = false;
-    for mut p in parse(source, newlines_per_paragraph) {
-        if gb {
-            let before = p.items.len();
-            p.items.retain(|i| {
-                !matches!(i, Item::LinkStart(_) | Item::PlayStart(_) | Item::LinkEnd | Item::Music(..) | Item::Target(_))
-            });
-            dropped |= p.items.len() != before;
+    let count = runs.len();
+    for (n, (text, writing)) in runs.into_iter().enumerate() {
+        layout.writing = writing;
+        if writing.cjk() {
+            layout.cjk(&text, newlines_per_paragraph, n + 1 == count)?;
+            continue;
         }
-        layout.paragraph(&p)?;
+        for mut p in parse(&text, newlines_per_paragraph) {
+            if gb {
+                let before = p.items.len();
+                p.items.retain(|i| {
+                    !matches!(i, Item::LinkStart(_) | Item::PlayStart(_) | Item::LinkEnd | Item::Music(..) | Item::Target(_))
+                });
+                dropped |= p.items.len() != before;
+            }
+            layout.paragraph(&p)?;
+        }
     }
-    if dropped {
-        layout.warnings.push("links and songs are left out: the GB reader has none".into());
+    let w = "links and songs are left out: the GB reader has none".to_owned();
+    if dropped && !layout.warnings.contains(&w) {
+        layout.warnings.push(w);
     }
+    layout.warn_missing_glyphs();
     Ok(layout)
 }
 
@@ -1146,7 +1249,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             template.len()
         )));
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing, &opts.styles)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing, &opts.typesetting)?;
     let lines = layout.lines.clone();
     // The title and author are encoded like text (`80 nn` for characters
     // outside ASCII), numbering any new glyphs after the text's.
@@ -1253,7 +1356,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     align4(&mut rom, 0);
 
     // Glyphs: ASCII 0x20–0x7F, then the extra characters.
-    let fonts = Fonts::new(font, &opts.styles);
+    let fonts = Fonts::new(font, &opts.typesetting);
     { let a = addr(&rom); put(&mut rom, 0x28, a); }
     for c in (0x20u8..=0x7F).map(char::from).chain(layout.glyphs.extra.iter().copied()) {
         rom.extend(fonts.glyph(drawn_as(c)).record());

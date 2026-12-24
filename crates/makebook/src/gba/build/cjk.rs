@@ -77,6 +77,8 @@ enum Made {
 }
 
 struct State {
+    /// The text runs to the end of the book.
+    last: bool,
     tokens: Vec<Token>,
     at: usize,
     /// Newlines read but not yet acted on.
@@ -89,9 +91,11 @@ struct State {
 }
 
 impl Layout<'_> {
-    /// Lay out the whole text the CJK way.
-    pub(super) fn cjk(&mut self, source: &str, newlines_per_paragraph: usize) -> Result<(), Error> {
+    /// Lay out text the CJK way. `last`: the text runs to the end of the
+    /// book (if not, more paragraphs follow in another writing).
+    pub(super) fn cjk(&mut self, source: &str, newlines_per_paragraph: usize, last: bool) -> Result<(), Error> {
         let mut st = State {
+            last,
             tokens: tokens(source),
             at: 0,
             pending: 0,
@@ -138,8 +142,9 @@ impl Layout<'_> {
                 Made::Code(_) => unreachable!("only codes and the end are returned"),
             }
         }
-        if dropped {
-            self.warnings.push("links and songs are left out: the GB reader has none".into());
+        let w = "links and songs are left out: the GB reader has none".to_owned();
+        if dropped && !self.warnings.contains(&w) {
+            self.warnings.push(w);
         }
         Ok(())
     }
@@ -189,7 +194,11 @@ impl Layout<'_> {
                     return Ok(Made::Line(line));
                 }
                 Token::End | Token::Code(Item::Volume | Item::NoIndent | Item::Index | Item::Picture(_)) => {
-                    if line.is_empty() {
+                    // At the end of the book, a line with only the indent
+                    // is still written (after a final newline); where
+                    // another writing takes over, it isn't.
+                    let only_codes = !line.iter().any(|p| matches!(p, Piece::Char(_)));
+                    if line.is_empty() || token == Token::End && !st.last && only_codes {
                         return Ok(Made::Code(token));
                     }
                     // The line ends first; the code is read again.
@@ -269,12 +278,19 @@ mod tests {
     /// Lines of `text` laid out as `writing`, each as text: a glyph
     /// `80 nn` shown as the character it was made from, `01 x` as `|x|`.
     fn lines(text: &str, writing: Writing) -> Vec<String> {
+        lines_with(text, writing, false)
+    }
+
+    /// As `lines`, with the writing chosen paragraph by paragraph if
+    /// `mixed`.
+    fn lines_with(text: &str, writing: Writing, mixed: bool) -> Vec<String> {
         let mut font = Font::new("test", 12);
         for (i, g) in font.glyphs.iter_mut().enumerate() {
             g.width = if i < 0x80 { 6 } else { 13 };
+            g.rows[0] = 1;
         }
-        let styles = Default::default();
-        let layout = lay_out(&font, text, 2, 13, std::path::Path::new("."), GBA_SCREEN, false, writing, &styles).unwrap();
+        let typesetting = crate::Typesetting { mixed_writing: mixed, ..Default::default() };
+        let layout = lay_out(&font, text, 2, 13, std::path::Path::new("."), GBA_SCREEN, false, writing, &typesetting).unwrap();
         layout
             .lines
             .iter()
@@ -317,5 +333,21 @@ mod tests {
         // A marker at a paragraph's start leaves the indent on a line of
         // its own; the text after it isn't indented.
         assert_eq!(lines("~cあ", Japanese), ["|13|", "あ"]);
+    }
+
+    #[test]
+    fn mixed_writing_by_paragraph() {
+        let text = "あい\n\nHello there\n\n~c12\n\nうえ\n";
+        // One writing for the book: Latin letters broken like kana.
+        assert_eq!(lines_with(text, Japanese, false), ["|13|あい", "|13|Hello\u{3000}there", "|13|", "12", "|13|うえ"]);
+        // Mixed: the English paragraph is laid out as English (closing
+        // space), and the run of Japanese before it doesn't end with an
+        // indent-only line; "12" has no letters and stays Japanese.
+        assert_eq!(lines_with(text, Japanese, true), ["|13|あい", "|13|Hello there ", "|13|", "12", "|13|うえ"]);
+        // Hebrew in an English book is right to left.
+        let l = lines_with("One two.\n\nאבג דה.\n\nThree.", Writing::Western, true);
+        assert_eq!(l[0], "|13|One two. ");
+        assert!(l[1].starts_with('|') && l[1].ends_with("גבא"), "{}", l[1]);
+        assert_eq!(l[2], lines_with("Three.", Writing::Western, false)[0]);
     }
 }

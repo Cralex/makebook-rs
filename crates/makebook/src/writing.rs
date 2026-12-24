@@ -48,8 +48,14 @@ impl Writing {
 
     /// Choose the writing from the letters of a text: the script with the
     /// most letters wins, so a few Hebrew words in an English book don't
-    /// turn it right to left. Japanese is told from Chinese by its kana.
+    /// turn it right to left. A CJK character counts as two letters, being
+    /// closer to a word. Japanese is told from Chinese by its kana.
     pub fn detect(text: &str) -> Self {
+        Writing::detect_letters(text).unwrap_or_default()
+    }
+
+    /// As [`Writing::detect`], but `None` for a text with no letters.
+    pub fn detect_letters(text: &str) -> Option<Self> {
         let (mut western, mut hebrew, mut arabic, mut kana, mut han, mut hangul) = (0usize, 0, 0, 0, 0, 0);
         for c in text.chars() {
             match u32::from(c) {
@@ -62,9 +68,12 @@ impl Writing {
                 _ => {}
             }
         }
-        let cjk = kana + han + hangul;
+        let cjk = 2 * (kana + han + hangul);
         let most = western.max(hebrew).max(arabic).max(cjk);
-        if most == 0 || most == western {
+        if most == 0 {
+            return None;
+        }
+        Some(if most == western {
             Writing::Western
         } else if most == hebrew {
             Writing::Hebrew
@@ -77,7 +86,7 @@ impl Writing {
             Writing::Japanese
         } else {
             Writing::Chinese
-        }
+        })
     }
 
     /// Lines run right to left.
@@ -147,6 +156,10 @@ mod tests {
         assert_eq!(Writing::detect("第一章\n\n這是第一段。"), Writing::Chinese);
         assert_eq!(Writing::detect("제1장\n\n첫 번째 단락입니다."), Writing::Korean);
         assert_eq!(Writing::detect(""), Writing::Western);
+        assert_eq!(Writing::detect_letters("~c 12. * * *"), Some(Writing::Western)); // 'c'
+        assert_eq!(Writing::detect_letters("12. * * *"), None);
+        // An English word in a Japanese sentence.
+        assert_eq!(Writing::detect("私はiPhoneを使います。"), Writing::Japanese);
     }
 
     #[test]

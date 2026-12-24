@@ -19,18 +19,7 @@
 //! Styles end at a blank line whatever the markup.
 
 use crate::font::{Font, Glyph};
-
-/// Style settings for a book.
-#[derive(Clone, Debug, Default)]
-pub struct Styles {
-    /// Italic glyphs, at the code points of the characters they draw.
-    /// Characters it leaves empty are drawn slanted. `None`: all slanted.
-    pub italic_font: Option<Font>,
-    /// Bold glyphs, likewise. Characters it leaves empty are thickened.
-    pub bold_font: Option<Font>,
-    /// Read Markdown's emphasis (`*text*`, `**text**` and the like).
-    pub markdown: bool,
-}
+use crate::Typesetting;
 
 /// A style of text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,24 +73,32 @@ fn takes_style(c: char) -> bool {
         && matches!(u32::from(c), 0x21..=0x058F | 0x1D00..=0x1FFF | 0x2010..=0x205E | 0x20A0..=0x20CF | 0x2100..=0x214F)
 }
 
-/// The regular font and any style fonts.
+/// The fonts a book is drawn with: the regular font, fallbacks for
+/// characters it lacks, and style fonts.
 #[derive(Clone, Copy)]
 pub struct Fonts<'a> {
     pub regular: &'a Font,
+    pub fallbacks: &'a [Font],
     pub italic: Option<&'a Font>,
     pub bold: Option<&'a Font>,
 }
 
 impl<'a> Fonts<'a> {
-    pub fn new(regular: &'a Font, styles: &'a Styles) -> Self {
-        Fonts { regular, italic: styles.italic_font.as_ref(), bold: styles.bold_font.as_ref() }
+    pub fn new(regular: &'a Font, t: &'a Typesetting) -> Self {
+        Fonts { regular, fallbacks: &t.fallback_fonts, italic: t.italic_font.as_ref(), bold: t.bold_font.as_ref() }
+    }
+
+    /// The unstyled glyph for a character: from the regular font, or the
+    /// first fallback that has it. `None` if no font has it.
+    pub fn base_glyph(&self, c: char) -> Option<Glyph> {
+        std::iter::once(self.regular).chain(self.fallbacks).find_map(|f| f.glyph(c).filter(|g| drawn(c, g)).copied())
     }
 
     /// The glyph a layout character is drawn with.
     pub fn glyph(&self, c: char) -> Glyph {
         let (c, style) = plain(c);
-        let from = |font: Option<&Font>| font.and_then(|f| f.glyph(c)).filter(|g| !is_missing(g)).copied();
-        let regular = self.regular.glyph(c).copied().unwrap_or_default();
+        let from = |font: Option<&Font>| font.and_then(|f| f.glyph(c)).filter(|g| drawn(c, g)).copied();
+        let regular = self.base_glyph(c).or_else(|| self.regular.glyph(c).copied()).unwrap_or_default();
         match (style.italic, style.bold) {
             (false, false) => regular,
             (true, false) => from(self.italic).unwrap_or_else(|| slant(&regular, self.regular.height)),
@@ -116,7 +113,14 @@ impl<'a> Fonts<'a> {
     }
 }
 
-/// A glyph the font leaves empty.
+/// Whether a font draws `c` with `g`: it has pixels, or `c` is a space.
+/// (Makebook's fonts fill characters they lack with blank glyphs of some
+/// width: Font_12 has no Arabic, only 4-pixel blanks.)
+fn drawn(c: char, g: &Glyph) -> bool {
+    c.is_whitespace() || g.rows.iter().any(|&r| r != 0)
+}
+
+/// A glyph with no width and no pixels.
 fn is_missing(g: &Glyph) -> bool {
     g.width == 0 && g.rows.iter().all(|&r| r == 0)
 }
@@ -331,7 +335,7 @@ mod tests {
     #[test]
     fn tilde_markup() {
         let f = font();
-        let fonts = Fonts { regular: &f, italic: None, bold: None };
+        let fonts = Fonts { regular: &f, fallbacks: &[], italic: None, bold: None };
         let t = |s| shown(&apply(s, false, &fonts));
         assert_eq!(t("a ~*big~/* dog"), "a [big] dog");
         assert_eq!(t("~*one two~/*"), "[one] [two]");
@@ -343,7 +347,7 @@ mod tests {
     #[test]
     fn markdown_markup() {
         let f = font();
-        let fonts = Fonts { regular: &f, italic: None, bold: None };
+        let fonts = Fonts { regular: &f, fallbacks: &[], italic: None, bold: None };
         let md = |s| shown(&apply(s, true, &fonts));
         assert_eq!(md("He *said* _no_."), "He [said] [no].");
         assert_eq!(md("**bold**, __bold__ and ***both***"), "{bold}, {bold} and <both>");
@@ -361,7 +365,7 @@ mod tests {
         it.glyphs['a' as usize] = Glyph { width: 6, combining: false, rows: [1; 16] };
         // ',' is the same as the regular one: it stays regular.
         it.glyphs[',' as usize] = regular.glyphs[',' as usize];
-        let fonts = Fonts { regular: &regular, italic: Some(&it), bold: None };
+        let fonts = Fonts { regular: &regular, fallbacks: &[], italic: Some(&it), bold: None };
         assert_eq!(shown(&apply("~*ab,", false, &fonts)), "[ab],");
         let italic = Style { italic: true, bold: false };
         assert_eq!(fonts.glyph(styled('a', italic).unwrap()).rows, [1; 16]);
@@ -374,5 +378,25 @@ mod tests {
         assert_eq!(fonts.glyph(styled('b', Style { italic: false, bold: true }).unwrap()).rows[4], r | r >> 1);
         let both = fonts.glyph(styled('a', Style { italic: true, bold: true }).unwrap());
         assert_eq!((both.width, both.rows[0]), (7, 1));
+    }
+
+    #[test]
+    fn fallback_fonts_fill_blank_glyphs() {
+        let mut regular = Font::new("regular", 12);
+        regular.glyphs['a' as usize] = Glyph { width: 5, combining: false, rows: [1; 16] };
+        // A blank placeholder with a width, as Makebook's fonts have.
+        regular.glyphs['b' as usize].width = 4;
+        let mut extra = Font::new("extra", 12);
+        extra.glyphs['a' as usize] = Glyph { width: 9, combining: false, rows: [2; 16] };
+        extra.glyphs['b' as usize] = Glyph { width: 6, combining: false, rows: [3; 16] };
+        let fallbacks = [extra];
+        let fonts = Fonts { regular: &regular, fallbacks: &fallbacks, italic: None, bold: None };
+        assert_eq!(fonts.glyph('a').width, 5);
+        assert_eq!(fonts.glyph('b').width, 6);
+        assert_eq!(fonts.base_glyph('c'), None);
+        // A space is drawn blank: it isn't missing.
+        regular.glyphs[' ' as usize].width = 3;
+        let fonts = Fonts { regular: &regular, fallbacks: &[], italic: None, bold: None };
+        assert_eq!(fonts.base_glyph(' ').map(|g| g.width), Some(3));
     }
 }

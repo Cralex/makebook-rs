@@ -44,7 +44,7 @@ fn rebuild(template: &[u8], fonts: &[(u8, Font)], source: &Path, book: &Path) ->
     for (text, writing, detected) in readings(source) {
         for (_, font) in fonts.iter().filter(|(h, _)| *h == orig[0x151]) {
             for npp in [2, 1] {
-                match rebuild_with(template, font, source, book, npp, &text, writing) {
+                match rebuild_with(template, font, source, book, npp, &text, writing, detected) {
                     Ok(()) => return Ok(detected),
                     Err(e) => {
                         let retry = e.starts_with("line ") || e.contains(" lines, ");
@@ -64,7 +64,8 @@ fn rebuild(template: &[u8], fonts: &[(u8, Font)], source: &Path, book: &Path) ->
 /// (the encoding guessed and the writing chosen from the text), then as
 /// UTF-8 or 1252, then in each code page that changes the layout (an
 /// ASCII text can be built with any of them, with different results). The
-/// flag marks the detected reading.
+/// flag marks the detected reading, which is laid out with the writing
+/// chosen paragraph by paragraph, as the command line does.
 fn readings(source: &Path) -> Vec<(String, Writing, bool)> {
     let raw = std::fs::read(source).unwrap();
     let (text, _) = codepage::decode_auto(&raw);
@@ -97,6 +98,7 @@ fn furthest(a: String, b: String) -> String {
     if rank(&b) > rank(&a) { b } else { a }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_with(
     template: &[u8],
     font: &Font,
@@ -105,6 +107,7 @@ fn rebuild_with(
     npp: usize,
     text: &str,
     writing: Writing,
+    mixed_writing: bool,
 ) -> Result<(), String> {
     let orig = std::fs::read(book).map_err(|e| e.to_string())?;
     let theirs = Book::new(&orig).map_err(|e| format!("not a 4.92 GB book: {e}"))?;
@@ -114,6 +117,7 @@ fn rebuild_with(
         base_dir: source.parent().unwrap().to_owned(),
         newlines_per_paragraph: npp,
         writing,
+        typesetting: makebook::Typesetting { mixed_writing, ..Default::default() },
         indent: book_indent(lines.iter().map(|(_, l)| &l[..]), writing).unwrap_or_else(|| writing.default_indent(font.height)),
         ..Default::default()
     };
