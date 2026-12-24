@@ -49,6 +49,69 @@ pub fn decode_source(bytes: &[u8]) -> String {
     }
 }
 
+/// Makebook's right-to-left code pages: Hebrew and Arabic.
+pub fn is_right_to_left(code_page: u16) -> bool {
+    matches!(code_page, 1255 | 1256)
+}
+
+/// Decode text in a Windows code page Makebook offers (874, 932, 936, 949,
+/// 950, 1250–1258). For the single-byte pages, bytes the page leaves
+/// undefined become U+0000, as in Makebook's tables. `None` for other code
+/// pages.
+pub fn decode(bytes: &[u8], code_page: u16) -> Option<String> {
+    if code_page == 1252 {
+        return Some(decode_cp1252(bytes));
+    }
+    let encoding = match code_page {
+        874 => encoding_rs::WINDOWS_874,
+        932 => encoding_rs::SHIFT_JIS,
+        936 => encoding_rs::GBK,
+        949 => encoding_rs::EUC_KR,
+        950 => encoding_rs::BIG5,
+        1250 => encoding_rs::WINDOWS_1250,
+        1251 => encoding_rs::WINDOWS_1251,
+        1253 => encoding_rs::WINDOWS_1253,
+        1254 => encoding_rs::WINDOWS_1254,
+        1255 => encoding_rs::WINDOWS_1255,
+        1256 => encoding_rs::WINDOWS_1256,
+        1257 => encoding_rs::WINDOWS_1257,
+        1258 => encoding_rs::WINDOWS_1258,
+        _ => return None,
+    };
+    let (text, _) = encoding.decode_without_bom_handling(bytes);
+    if code_page >= 1250 || code_page == 874 {
+        // Single-byte pages, matched to Makebook's tables: an undefined byte
+        // decodes to U+FFFD or a C1 control here. Makebook's 874, 1257 and
+        // 1258 tables keep the C1 control; the others leave the byte
+        // unmapped (U+0000). A few bytes differ outright.
+        let keep_c1 = matches!(code_page, 874 | 1257 | 1258);
+        let fixed = |b: u8| -> Option<char> {
+            match (code_page, b) {
+                (874, 0xDB..=0xDE) => char::from_u32(0xF8C1 + u32::from(b - 0xDB)),
+                (874, 0xFC..=0xFF) => char::from_u32(0xF8C5 + u32::from(b - 0xFC)),
+                (1257, 0xA1) => Some('\u{F8FC}'),
+                (1257, 0xA5) => Some('\u{F8FD}'),
+                (1255, 0xCA) => Some('\0'),
+                _ => None,
+            }
+        };
+        Some(
+            bytes
+                .iter()
+                .zip(text.chars())
+                .map(|(&b, c)| match fixed(b) {
+                    Some(f) => f,
+                    None if c == '\u{FFFD}' => if keep_c1 && (0x80..0xA0).contains(&b) { char::from(b) } else { '\0' },
+                    None if ('\u{80}'..='\u{9F}').contains(&c) && !keep_c1 => '\0',
+                    None => c,
+                })
+                .collect(),
+        )
+    } else {
+        Some(text.into_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
