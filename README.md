@@ -41,13 +41,15 @@ Early work. What works today:
   western, hebrew, arabic, japanese, chinese or korean) comes from the
   script most of the text is in. `--code-page` and `--writing` override
   them; `--code-page` alone sets both, as in Makebook.
-- Italics, which Makebook doesn't have: `~*italic~/*`, and with
-  `--markdown`, `*italic*` and `_italic_` too (as in Markdown exports and
-  Project Gutenberg texts). Each italic character is a glyph of its own,
-  from an italic font (`--italic-font`), or else the regular glyph
-  slanted. A character that looks the same in italics (such as a comma)
-  stays regular, so it doesn't use one of a book's 256 glyphs beyond
-  ASCII. The build reports how many of them a book uses.
+- Italics and bold, which Makebook doesn't have: `~*italic~/*` and
+  `~**bold~/**`, and with `--markdown`, Markdown's `*italic*`, `_italic_`,
+  `**bold**`, `__bold__` and `***both***` too (as in Markdown exports and
+  Project Gutenberg texts). Each styled character is a glyph of its own:
+  from an italic or bold font (`--italic-font`, `--bold-font`), or else the
+  regular glyph slanted or thickened. A character that looks the same
+  styled (such as an italic comma) stays as it is, so it doesn't use one
+  of a book's 256 glyphs beyond ASCII. The build reports how many of them
+  a book uses: a full set of letters and digits in one style takes 62.
 
 Planned:
 
@@ -75,7 +77,7 @@ cargo run --release -- book build mybook.txt --template book.gb --font Font_16.g
 # would have laid out right to left:
 cargo run --release -- book build old.txt --code-page 1251 ...
 cargo run --release -- book build ascii.txt --writing hebrew ...
-# Italics from Markdown, drawn with an italic font:
+# Italics and bold from Markdown, italics drawn with an italic font:
 cargo run --release -- book build mybook.txt --template book.gba --font Font_12.gbf \
     --markdown --italic-font Font_12_italic.gbf
 # An italic font from one that draws italics in place of À–ÿ, such as

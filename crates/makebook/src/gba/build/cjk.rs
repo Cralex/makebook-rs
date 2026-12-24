@@ -273,8 +273,8 @@ mod tests {
         for (i, g) in font.glyphs.iter_mut().enumerate() {
             g.width = if i < 0x80 { 6 } else { 13 };
         }
-        let italics = Default::default();
-        let layout = lay_out(&font, text, 2, 13, std::path::Path::new("."), GBA_SCREEN, false, writing, &italics).unwrap();
+        let styles = Default::default();
+        let layout = lay_out(&font, text, 2, 13, std::path::Path::new("."), GBA_SCREEN, false, writing, &styles).unwrap();
         layout
             .lines
             .iter()

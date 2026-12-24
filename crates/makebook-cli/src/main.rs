@@ -93,8 +93,12 @@ struct BuildArgs {
     /// slanting the regular glyph [default: all slanted]
     #[arg(long)]
     italic_font: Option<PathBuf>,
-    /// Also read Markdown's `*italic*` and `_italic_` as italics (bold is
-    /// read as plain text), and `\*` as a literal `*`
+    /// Font for bold (`~**bold~/**`), likewise. Characters it lacks are
+    /// drawn by thickening the regular glyph [default: all thickened]
+    #[arg(long)]
+    bold_font: Option<PathBuf>,
+    /// Also read Markdown's emphasis: `*italic*`, `_italic_`, `**bold**`,
+    /// `__bold__` and `***both***`, and `\*` as a literal `*`
     #[arg(long)]
     markdown: bool,
     /// Center the title and author lines with leading spaces, as
@@ -238,8 +242,9 @@ fn main() -> Result<()> {
             let title = a.title.unwrap_or(stem);
             let scroll_language = scroll_language(&a.scroll_language)?;
             let gb = is_gb(&template);
-            let italics = makebook::italic::Italics {
-                font: a.italic_font.as_ref().map(load).transpose()?,
+            let styles = makebook::style::Styles {
+                italic_font: a.italic_font.as_ref().map(load).transpose()?,
+                bold_font: a.bold_font.as_ref().map(load).transpose()?,
                 markdown: a.markdown,
             };
             let indent = a.indent.unwrap_or_else(|| writing.default_indent(font.height));
@@ -266,7 +271,7 @@ fn main() -> Result<()> {
                     scroll_language,
                     splash_count: a.splash_count,
                     writing,
-                    italics,
+                    styles,
                     indent,
                     cart_type: a.cart_type.unwrap_or(defaults.cart_type),
                     ram_size: a.ram_size.unwrap_or(defaults.ram_size),
@@ -308,7 +313,7 @@ fn main() -> Result<()> {
                 author: author_text,
                 scroll_language,
                 writing,
-                italics,
+                styles,
                 indent,
                 user_name: a.user_name,
                 newlines_per_paragraph: usize::from(a.newlines),

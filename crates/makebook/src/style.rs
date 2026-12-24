@@ -1,0 +1,378 @@
+//! Italic and bold text, which Makebook doesn't have.
+//!
+//! The reader draws whatever glyph the book's table holds for each glyph
+//! number, so an italic or bold letter is a glyph of its own. Markup is
+//! applied to the text before layout: each styled character becomes a code
+//! of its own in a private-use plane no text or Makebook font uses (U+F0000
+//! and up, a quarter of the plane per style). Layout then measures and
+//! numbers it like any other character.
+//!
+//! An italic glyph comes from the italic font, or failing that is the
+//! regular glyph slanted. A bold glyph comes from the bold font, or is the
+//! glyph thickened; bold italic is the italic glyph thickened. A character
+//! that looks the same styled (such as italic punctuation) stays as it is,
+//! so it costs no glyph.
+//!
+//! Markup: `~*` … `~/*` is italic and `~**` … `~/**` bold. With Markdown
+//! on, `*text*` and `_text_` are italic, `**text**` and `__text__` bold and
+//! `***text***` both, and a backslash before punctuation makes it literal.
+//! Styles end at a blank line whatever the markup.
+
+use crate::font::{Font, Glyph};
+
+/// Style settings for a book.
+#[derive(Clone, Debug, Default)]
+pub struct Styles {
+    /// Italic glyphs, at the code points of the characters they draw.
+    /// Characters it leaves empty are drawn slanted. `None`: all slanted.
+    pub italic_font: Option<Font>,
+    /// Bold glyphs, likewise. Characters it leaves empty are thickened.
+    pub bold_font: Option<Font>,
+    /// Read Markdown's emphasis (`*text*`, `**text**` and the like).
+    pub markdown: bool,
+}
+
+/// A style of text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub italic: bool,
+    pub bold: bool,
+}
+
+/// Where styled codes start.
+const BASE: u32 = 0xF0000;
+/// Characters below this can be styled: each style has this many codes.
+const STYLED: u32 = 0x4000;
+
+impl Style {
+    const PLAIN: Style = Style { italic: false, bold: false };
+
+    /// The style's quarter of the plane, 1–3 (0 is plain).
+    fn index(self) -> u32 {
+        u32::from(self.italic) | u32::from(self.bold) << 1
+    }
+}
+
+/// The code for a character in a style, if it can be styled.
+pub fn styled(c: char, style: Style) -> Option<char> {
+    let c = u32::from(c);
+    match style.index() {
+        0 => char::from_u32(c),
+        n if c < STYLED => char::from_u32(BASE + (n - 1) * STYLED + c),
+        _ => None,
+    }
+}
+
+/// A character without its style, and the style.
+pub fn plain(c: char) -> (char, Style) {
+    match u32::from(c).checked_sub(BASE) {
+        Some(p) if p < 3 * STYLED => {
+            let n = p / STYLED + 1;
+            let style = Style { italic: n & 1 != 0, bold: n & 2 != 0 };
+            (char::from_u32(p % STYLED).unwrap_or(c), style)
+        }
+        _ => (c, Style::PLAIN),
+    }
+}
+
+/// Characters that take styles: letters, digits and punctuation of the
+/// scripts they are used with (Latin, Greek, Cyrillic, general
+/// punctuation). Spaces, and Hebrew, Arabic and CJK, stay as they are.
+fn takes_style(c: char) -> bool {
+    !c.is_whitespace()
+        && !c.is_control()
+        && matches!(u32::from(c), 0x21..=0x058F | 0x1D00..=0x1FFF | 0x2010..=0x205E | 0x20A0..=0x20CF | 0x2100..=0x214F)
+}
+
+/// The regular font and any style fonts.
+#[derive(Clone, Copy)]
+pub struct Fonts<'a> {
+    pub regular: &'a Font,
+    pub italic: Option<&'a Font>,
+    pub bold: Option<&'a Font>,
+}
+
+impl<'a> Fonts<'a> {
+    pub fn new(regular: &'a Font, styles: &'a Styles) -> Self {
+        Fonts { regular, italic: styles.italic_font.as_ref(), bold: styles.bold_font.as_ref() }
+    }
+
+    /// The glyph a layout character is drawn with.
+    pub fn glyph(&self, c: char) -> Glyph {
+        let (c, style) = plain(c);
+        let from = |font: Option<&Font>| font.and_then(|f| f.glyph(c)).filter(|g| !is_missing(g)).copied();
+        let regular = self.regular.glyph(c).copied().unwrap_or_default();
+        match (style.italic, style.bold) {
+            (false, false) => regular,
+            (true, false) => from(self.italic).unwrap_or_else(|| slant(&regular, self.regular.height)),
+            (false, true) => from(self.bold).unwrap_or_else(|| thicken(&regular)),
+            (true, true) => thicken(&from(self.italic).unwrap_or_else(|| slant(&regular, self.regular.height))),
+        }
+    }
+
+    /// Whether `c` looks different in `style`.
+    fn differs(&self, c: char, style: Style) -> bool {
+        styled(c, style).is_some_and(|s| self.glyph(s) != self.glyph(c))
+    }
+}
+
+/// A glyph the font leaves empty.
+fn is_missing(g: &Glyph) -> bool {
+    g.width == 0 && g.rows.iter().all(|&r| r == 0)
+}
+
+/// The glyph leaned to the right: rows above the baseline (taken as three
+/// quarters of the way down) move right by one pixel for every four, and
+/// the advance grows by one.
+pub fn slant(g: &Glyph, height: u8) -> Glyph {
+    if is_missing(g) || g.combining {
+        return *g;
+    }
+    let base = usize::from(height) * 3 / 4;
+    let mut out = *g;
+    for (y, row) in out.rows.iter_mut().enumerate() {
+        *row >>= base.saturating_sub(y) / 4;
+    }
+    out.width = g.width.saturating_add(1);
+    out
+}
+
+/// The glyph thickened: every pixel doubled to the right, and the advance
+/// one wider.
+pub fn thicken(g: &Glyph) -> Glyph {
+    if is_missing(g) || g.combining {
+        return *g;
+    }
+    let mut out = *g;
+    for row in &mut out.rows {
+        *row |= *row >> 1;
+    }
+    out.width = g.width.saturating_add(1);
+    out
+}
+
+/// Apply style markup: return the text with the markup removed and each
+/// styled character replaced by its code. Markup inside other tilde codes
+/// (such as a picture's file name) is left alone.
+pub(crate) fn apply(text: &str, markdown: bool, fonts: &Fonts) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut tilde = Style::PLAIN;
+    // Open Markdown spans: delimiter and run length (1 italic, 2 bold,
+    // 3 both), innermost last.
+    let mut spans: Vec<(char, usize)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let style = Style {
+            italic: tilde.italic || spans.iter().any(|s| s.1 != 2),
+            bold: tilde.bold || spans.iter().any(|s| s.1 >= 2),
+        };
+        let c = chars[i];
+        if c == '\n' && blank_line_follows(&chars, i) {
+            (tilde, spans) = (Style::PLAIN, Vec::new());
+        }
+        if c == '~' {
+            if let Some(end) = crate::gba::build::tag_end(&chars, i) {
+                out.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            let at = |s: &str| chars[i + 1..].starts_with(&s.chars().collect::<Vec<_>>());
+            let (code, len, on) = if at("**") {
+                ("b", 3, true)
+            } else if at("/**") {
+                ("b", 4, false)
+            } else if at("*") {
+                ("i", 2, true)
+            } else if at("/*") {
+                ("i", 3, false)
+            } else {
+                ("", 0, false)
+            };
+            if len > 0 {
+                if code == "b" { tilde.bold = on } else { tilde.italic = on }
+                i += len;
+                continue;
+            }
+        }
+        if markdown && c == '\\' && chars.get(i + 1).is_some_and(|n| n.is_ascii_punctuation()) {
+            push(&mut out, chars[i + 1], style, fonts);
+            i += 2;
+            continue;
+        }
+        if markdown && (c == '*' || c == '_') {
+            let run = chars[i..].iter().take_while(|&&d| d == c).count();
+            if spans.last().is_some_and(|&(d, n)| d == c && n == run) && closes(&chars, i, run) {
+                spans.pop();
+                i += run;
+                continue;
+            }
+            if run <= 3 && opens(&chars, i, run) && closer_ahead(&chars, i, run) {
+                spans.push((c, run));
+                i += run;
+                continue;
+            }
+        }
+        push(&mut out, c, style, fonts);
+        i += 1;
+    }
+    out
+}
+
+fn push(out: &mut String, c: char, style: Style, fonts: &Fonts) {
+    match styled(c, style) {
+        Some(s) if style != Style::PLAIN && takes_style(c) && fonts.differs(c, style) => out.push(s),
+        _ => out.push(c),
+    }
+}
+
+/// A blank line (only spaces and CRs before the next newline) follows the
+/// newline at `i`.
+fn blank_line_follows(chars: &[char], i: usize) -> bool {
+    chars[i + 1..].iter().take_while(|&&c| c != '\n').all(|&c| c == '\r' || c == ' ' || c == '\t')
+        && chars[i + 1..].contains(&'\n')
+}
+
+/// A delimiter run at `i` can open a span: text follows it, and for `_`,
+/// it doesn't follow a letter or digit (so `snake_case` stays as it is).
+fn opens(chars: &[char], i: usize, run: usize) -> bool {
+    let next = chars.get(i + run);
+    let prev = i.checked_sub(1).map(|p| chars[p]);
+    next.is_some_and(|n| !n.is_whitespace()) && !(chars[i] == '_' && prev.is_some_and(char::is_alphanumeric))
+}
+
+/// A delimiter run at `i` can close a span: it follows text, and for `_`,
+/// no letter or digit follows it.
+fn closes(chars: &[char], i: usize, run: usize) -> bool {
+    let prev = i.checked_sub(1).map(|p| chars[p]);
+    let next = chars.get(i + run);
+    prev.is_some_and(|p| !p.is_whitespace()) && !(chars[i] == '_' && next.is_some_and(|n| n.is_alphanumeric()))
+}
+
+/// A run that closes the one at `i` comes before the next blank line, so
+/// a lone `*` or `_` stays as it is.
+fn closer_ahead(chars: &[char], i: usize, run: usize) -> bool {
+    let d = chars[i];
+    let mut j = i + run;
+    while j < chars.len() {
+        if chars[j] == '\n' && blank_line_follows(chars, j) {
+            return false;
+        }
+        if chars[j] == '\\' && chars.get(j + 1).is_some_and(|n| n.is_ascii_punctuation()) {
+            j += 2;
+            continue;
+        }
+        if chars[j] == d {
+            let n = chars[j..].iter().take_while(|&&c| c == d).count();
+            if n == run && closes(chars, j, n) {
+                return true;
+            }
+            j += n;
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A font where every printable character has a glyph of its own.
+    fn font() -> Font {
+        let mut f = Font::new("test", 12);
+        for (i, g) in f.glyphs.iter_mut().enumerate().skip(0x21).take(0x500) {
+            g.width = 5;
+            g.rows[4] = (i as u16) | 0x8000;
+        }
+        f
+    }
+
+    /// The text with styled characters marked: `[italic]`, `{bold}`,
+    /// `<both>`.
+    fn shown(s: &str) -> String {
+        let mut out = String::new();
+        let mut open = Style::PLAIN;
+        let close = |out: &mut String, st: Style| match (st.italic, st.bold) {
+            (true, false) => out.push(']'),
+            (false, true) => out.push('}'),
+            (true, true) => out.push('>'),
+            _ => {}
+        };
+        for c in s.chars() {
+            let (c, st) = plain(c);
+            if st != open {
+                close(&mut out, open);
+                match (st.italic, st.bold) {
+                    (true, false) => out.push('['),
+                    (false, true) => out.push('{'),
+                    (true, true) => out.push('<'),
+                    _ => {}
+                }
+                open = st;
+            }
+            out.push(c);
+        }
+        close(&mut out, open);
+        out
+    }
+
+    #[test]
+    fn codes_round_trip() {
+        for style in [Style::PLAIN, Style { italic: true, bold: false }, Style { italic: false, bold: true }, Style { italic: true, bold: true }] {
+            for c in ['a', 'é', 'Ж', '\u{3FFF}'] {
+                assert_eq!(plain(styled(c, style).unwrap()), (c, style));
+            }
+        }
+        assert_eq!(styled('中', Style { italic: true, bold: false }), None);
+    }
+
+    #[test]
+    fn tilde_markup() {
+        let f = font();
+        let fonts = Fonts { regular: &f, italic: None, bold: None };
+        let t = |s| shown(&apply(s, false, &fonts));
+        assert_eq!(t("a ~*big~/* dog"), "a [big] dog");
+        assert_eq!(t("~*one two~/*"), "[one] [two]");
+        assert_eq!(t("~**bold~/** ~*~**both~/**~/*"), "{bold} <both>");
+        // Ends at a blank line; markup in other codes is left alone.
+        assert_eq!(shown(&apply("~*a\n\nb ~b{x_*y.bmp}", true, &fonts)), "[a]\n\nb ~b{x_*y.bmp}");
+    }
+
+    #[test]
+    fn markdown_markup() {
+        let f = font();
+        let fonts = Fonts { regular: &f, italic: None, bold: None };
+        let md = |s| shown(&apply(s, true, &fonts));
+        assert_eq!(md("He *said* _no_."), "He [said] [no].");
+        assert_eq!(md("**bold**, __bold__ and ***both***"), "{bold}, {bold} and <both>");
+        assert_eq!(md("*a **b** c*"), "[a] <b> [c]");
+        assert_eq!(md("snake_case_name and 2 * 3 * 4"), "snake_case_name and 2 * 3 * 4");
+        assert_eq!(md("a lone * star\n\nand *b*"), "a lone * star\n\nand [b]");
+        assert_eq!(md(r"\*not\* *a\*b*"), "*not* [a*b]");
+        assert_eq!(shown(&apply("*not markdown*", false, &fonts)), "*not markdown*");
+    }
+
+    #[test]
+    fn glyphs_from_style_fonts_or_made() {
+        let regular = font();
+        let mut it = Font::new("italic", 12);
+        it.glyphs['a' as usize] = Glyph { width: 6, combining: false, rows: [1; 16] };
+        // ',' is the same as the regular one: it stays regular.
+        it.glyphs[',' as usize] = regular.glyphs[',' as usize];
+        let fonts = Fonts { regular: &regular, italic: Some(&it), bold: None };
+        assert_eq!(shown(&apply("~*ab,", false, &fonts)), "[ab],");
+        let italic = Style { italic: true, bold: false };
+        assert_eq!(fonts.glyph(styled('a', italic).unwrap()).rows, [1; 16]);
+        // 'b' isn't in the italic font: slanted.
+        let b = fonts.glyph(styled('b', italic).unwrap());
+        assert_eq!(b.width, 6);
+        assert_eq!(b.rows[4], regular.glyphs['b' as usize].rows[4] >> 1);
+        // Bold is thickened, bold italic the italic glyph thickened.
+        let r = regular.glyphs['b' as usize].rows[4];
+        assert_eq!(fonts.glyph(styled('b', Style { italic: false, bold: true }).unwrap()).rows[4], r | r >> 1);
+        let both = fonts.glyph(styled('a', Style { italic: true, bold: true }).unwrap());
+        assert_eq!((both.width, both.rows[0]), (7, 1));
+    }
+}
