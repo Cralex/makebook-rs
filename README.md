@@ -27,7 +27,12 @@ Early work. What works today:
   links or songs. Books rebuild byte for byte the same as Makebook's, apart
   from leftover bytes at the end of each bank (see `docs/formats.md`).
 
-Not yet: right-to-left (Hebrew, Arabic) and CJK text; right-to-left is in progress.
+- Right-to-left text (Hebrew and Arabic, code pages 1255 and 1256), laid
+  out as Makebook does: lines reversed and right-aligned, Arabic letters
+  shaped. Give `--code-page 1255` or `--code-page 1256`, also for a UTF-8
+  file.
+
+Not yet: CJK text (code pages 932, 936, 949 and 950).
 
 Planned:
 

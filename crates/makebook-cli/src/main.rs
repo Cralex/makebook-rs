@@ -31,8 +31,13 @@ enum BookCommand {
 
 #[derive(clap::Args)]
 struct BuildArgs {
-    /// Source text (UTF-8, or Windows-1252 if not valid UTF-8)
+    /// Source text (UTF-8, or in the code page given by --code-page)
     input: PathBuf,
+    /// Windows code page of the source text, as Makebook asks for when
+    /// opening a file (874, 932, 936, 949, 950, 1250-1258). A UTF-8 file
+    /// is read as UTF-8 whatever this says
+    #[arg(long, default_value_t = 1252)]
+    code_page: u16,
     /// Output ROM [default: the input with the extension .gb or .gba]
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -126,6 +131,18 @@ fn load(path: &PathBuf) -> Result<Font> {
     Font::parse(&data).with_context(|| format!("loading {}", path.display()))
 }
 
+/// Source text: UTF-8 if it has a byte-order mark or is valid UTF-8 with
+/// non-ASCII characters, otherwise the given code page.
+fn decode(raw: &[u8], code_page: u16) -> Result<String> {
+    if let Some(rest) = raw.strip_prefix(b"\xEF\xBB\xBF") {
+        return Ok(String::from_utf8_lossy(rest).into_owned());
+    }
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return Ok(s.to_owned());
+    }
+    makebook::codepage::decode(raw, code_page).with_context(|| format!("code page {code_page} is not one Makebook offers"))
+}
+
 /// A Game Boy ROM, by the Nintendo logo at 0x104 (a GBA ROM has its own
 /// logo at 0x04).
 fn is_gb(rom: &[u8]) -> bool {
@@ -162,7 +179,7 @@ fn main() -> Result<()> {
             let template = std::fs::read(&a.template).with_context(|| format!("reading {}", a.template.display()))?;
             let font = load(&a.font)?;
             let raw = std::fs::read(&a.input).with_context(|| format!("reading {}", a.input.display()))?;
-            let source = makebook::codepage::decode_source(&raw);
+            let source = decode(&raw, a.code_page)?;
             let stem = a.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let title = a.title.unwrap_or(stem);
             let scroll_language = scroll_language(&a.scroll_language)?;
@@ -189,6 +206,7 @@ fn main() -> Result<()> {
                     title2: author_text,
                     scroll_language,
                     splash_count: a.splash_count,
+                    code_page: a.code_page,
                     cart_type: a.cart_type.unwrap_or(defaults.cart_type),
                     ram_size: a.ram_size.unwrap_or(defaults.ram_size),
                     newlines_per_paragraph: usize::from(a.newlines),
@@ -223,6 +241,7 @@ fn main() -> Result<()> {
                 title: title_text,
                 author: author_text,
                 scroll_language,
+                code_page: a.code_page,
                 user_name: a.user_name,
                 newlines_per_paragraph: usize::from(a.newlines),
                 pad_to_power_of_two: !a.no_pad,

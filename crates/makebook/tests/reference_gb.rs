@@ -35,22 +35,53 @@ fn row(b: &[u8], glyphs: &[char]) -> String {
 /// Rebuild with two newlines a paragraph, Makebook's default, then with one
 /// ("Reduce Sequence of NewLines" unchecked) if the lines differ.
 fn rebuild(template: &[u8], fonts: &[(u8, Font)], source: &Path, book: &Path) -> Result<(), String> {
-    match rebuild_with(template, fonts, source, book, 2) {
-        Err(e) if e.starts_with("line ") || e.contains(" lines, ") => rebuild_with(template, fonts, source, book, 1).map_err(|_| e),
-        r => r,
+    // A right-to-left book (Hebrew or Arabic text) starts every text line
+    // with `01 x`: then try both code pages too. So does an LTR book whose
+    // lines are all indented, so try LTR first.
+    let orig = std::fs::read(book).map_err(|e| e.to_string())?;
+    let lines = Book::new(&orig).and_then(|b| b.lines()).map_err(|e| format!("not a 4.92 GB book: {e}"))?;
+    let rtl = lines.len() > 2 && lines[2..].iter().all(|(_, l)| l.first() == Some(&0x01));
+    let code_pages: &[Option<u16>] = if rtl { &[None, Some(1255), Some(1256)] } else { &[None] };
+    let mut first_err = None;
+    for &cp in code_pages {
+        for npp in [2, 1] {
+            match rebuild_with(template, fonts, source, book, npp, cp) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let retry = e.starts_with("line ") || e.contains(" lines, ");
+                    first_err.get_or_insert(e);
+                    if !retry {
+                        break;
+                    }
+                }
+            }
+        }
     }
+    Err(first_err.unwrap())
 }
 
-fn rebuild_with(template: &[u8], fonts: &[(u8, Font)], source: &Path, book: &Path, npp: usize) -> Result<(), String> {
+fn rebuild_with(
+    template: &[u8],
+    fonts: &[(u8, Font)],
+    source: &Path,
+    book: &Path,
+    npp: usize,
+    code_page: Option<u16>,
+) -> Result<(), String> {
     let orig = std::fs::read(book).map_err(|e| e.to_string())?;
     let theirs = Book::new(&orig).map_err(|e| format!("not a 4.92 GB book: {e}"))?;
     let font = &fonts.iter().find(|(h, _)| *h == orig[0x151]).ok_or("no font of that height")?.1;
-    let text = makebook::codepage::decode_source(&std::fs::read(source).unwrap());
+    let raw = std::fs::read(source).unwrap();
+    let text = match code_page {
+        Some(cp) => makebook::codepage::decode(&raw, cp).unwrap(),
+        None => makebook::codepage::decode_source(&raw),
+    };
     let lines = theirs.lines().map_err(|e| e.to_string())?;
     let mut opts = gb::Options {
         cart_title: String::from_utf8_lossy(&orig[0x134..0x143]).trim_end_matches('\0').to_owned(),
         base_dir: source.parent().unwrap().to_owned(),
         newlines_per_paragraph: npp,
+        code_page: code_page.unwrap_or(1252),
         ..Default::default()
     };
     let first = gb::build(template, font, &text, &opts).map_err(|e| e.to_string())?;

@@ -68,6 +68,10 @@ pub struct Options {
     /// Makebook's `midiinst.dat` (instrument table and samples), added to
     /// books with songs.
     pub instruments: Option<Vec<u8>>,
+    /// Windows code page of the text, as chosen when Makebook opens it.
+    /// 1255 (Hebrew) and 1256 (Arabic) lay lines out right to left, and
+    /// 1256 also shapes Arabic letters ([`crate::arabic`]).
+    pub code_page: u16,
     /// Language of the reader's scroll bar (field +0x10): see
     /// [`crate::gb::SCROLL_LANGUAGES`].
     pub scroll_language: u8,
@@ -95,6 +99,7 @@ impl Default for Options {
             base_dir: PathBuf::from("."),
             instruments: None,
             scroll_language: 0,
+            code_page: 1252,
             volume_table_tail: Vec::new(),
             heading_table_tail: Vec::new(),
         }
@@ -392,6 +397,10 @@ pub(crate) enum Marker {
 /// Lays paragraphs out into engine lines.
 pub(crate) struct Layout<'a> {
     screen: Screen,
+    /// Right-to-left lines (Makebook's layout for Hebrew and Arabic text).
+    rtl: bool,
+    /// Shape Arabic letters (code page 1256).
+    arabic: bool,
     /// Laying out for the GB reader (no links, pictures or songs).
     gb: bool,
     /// `~v` and `~c` in text order, with the line they apply to.
@@ -429,8 +438,10 @@ struct Word {
 
 impl Layout<'_> {
     fn width(&self, c: char) -> u32 {
+        // Makebook's word reader counts a combining glyph (such as a Hebrew
+        // vowel point) as no width.
         let g: Glyph = self.font.glyph(drawn_as(c)).copied().unwrap_or_default();
-        u32::from(g.width)
+        if g.combining { 0 } else { u32::from(g.width) }
     }
 
     fn link_id(&mut self, name: &str) -> u32 {
@@ -545,7 +556,8 @@ impl Layout<'_> {
                     // Makebook 4.92b shows a message and puts two empty,
                     // indented lines, and indents the text after it.
                     for _ in 0..2 {
-                        self.lines.push(vec![0x01, self.indent]);
+                        let blank = self.blank_line(true);
+                        self.lines.push(blank);
                     }
                     indent_next = true;
                     let w = format!("{why}; left out as blank lines");
@@ -571,13 +583,15 @@ impl Layout<'_> {
         }
         if has_content(&segment) || (!first && para.terminated) {
             if indent_next && !has_content(&segment) {
-                self.lines.push(vec![0x01, self.indent]);
+                let blank = self.blank_line(true);
+                self.lines.push(blank);
             } else {
                 self.text(&segment, first || indent_next, true)?;
             }
         }
         for _ in 0..para.blank_after {
-            self.lines.push(vec![0x01, self.indent]);
+            let blank = self.blank_line(true);
+            self.lines.push(blank);
         }
         Ok(())
     }
@@ -794,7 +808,7 @@ impl Layout<'_> {
         }
 
         // Cut words that are too wide into pieces, each laid out as a word.
-        let words: Vec<(Word, bool)> = words
+        let mut words: Vec<(Word, bool)> = words
             .into_iter()
             .flat_map(|(word, space_after)| {
                 let pieces = self.cut(word, space_after);
@@ -802,9 +816,32 @@ impl Layout<'_> {
                 pieces.into_iter().enumerate().map(move |(i, p)| (p, i + 1 < n || space_after))
             })
             .collect();
+        if self.arabic {
+            // Makebook shapes each piece after cutting and counts its width
+            // again from the shaped glyphs.
+            for (word, _) in &mut words {
+                word.items = shape_items(&word.items);
+                word.width = word.items.iter().map(|i| if let Item::Char(c) = i { self.width(*c) } else { 0 }).sum();
+            }
+        }
+        if self.rtl {
+            // Right to left, codes after a word's last character (such as a
+            // link end) come after the space that follows it.
+            for i in 0..words.len().saturating_sub(1) {
+                if !words[i].1 {
+                    continue;
+                }
+                let Some(last) = words[i].0.items.iter().rposition(|it| matches!(it, Item::Char(_))) else { continue };
+                let codes = words[i].0.items.split_off(last + 1);
+                if !codes.is_empty() {
+                    let next = &mut words[i + 1].0.items;
+                    next.splice(0..0, codes);
+                }
+            }
+        }
 
         let space = self.width(' ');
-        let mut line: Vec<u8> = if indented { vec![0x01, self.indent] } else { Vec::new() };
+        let mut line: Vec<Tok> = Vec::new();
         let mut x = if indented { u32::from(self.indent) } else { 0 };
         let mut first_line = true;
         let mut pending_space = false;
@@ -816,27 +853,37 @@ impl Layout<'_> {
             // Wrap if the word doesn't fit, unless the line is still empty
             // (x = 0). An indented line counts as started.
             if x > 0 && has_chars && x + extra + word.width > limit {
-                if pending_space && x + space <= limit + SPACE_SLACK {
-                    line.push(b' ');
+                let fits = pending_space && x + space <= limit + SPACE_SLACK;
+                if fits {
+                    line.push(Tok::Char(' '));
+                    x += space;
                 }
-                *self.lines.last_mut().unwrap() = std::mem::take(&mut line);
+                let done = std::mem::take(&mut line);
+                let encoded = self.finish_line(done, x, first_line && indented, pending_space && !fits)?;
+                *self.lines.last_mut().unwrap() = encoded;
                 self.lines.push(Vec::new());
                 x = 0;
                 first_line = false;
                 if let Some(code) = &self.open_link {
-                    line.extend(code);
+                    line.push(Tok::Code(code.clone()));
                 }
             } else if pending_space && (has_chars || x + space <= limit + SPACE_SLACK) {
                 // A space before codes only (such as a link end) is kept
                 // only if it fits.
-                line.push(b' ');
+                line.push(Tok::Char(' '));
                 x += space;
             }
             let line_no = self.current_line();
             for item in &word.items {
                 match item {
-                    Item::Char(c) => self.glyphs.encode(*c, &mut line)?,
-                    other => self.emit_code(other, &mut line, line_no),
+                    Item::Char(c) => line.push(Tok::Char(*c)),
+                    other => {
+                        let mut code = Vec::new();
+                        self.emit_code(other, &mut code, line_no);
+                        if !code.is_empty() {
+                            line.push(Tok::Code(code));
+                        }
+                    }
                 }
             }
             // Makebook's idea of the width, which leaves out a hyphen added
@@ -845,15 +892,78 @@ impl Layout<'_> {
             pending_space = space_after;
         }
         // A trailing space is kept only if it fits, like a word.
-        if pending_space && x + space <= self.screen.wrap + u32::from(first_line && indented) + SPACE_SLACK {
-            line.push(b' ');
+        let fits = pending_space && x + space <= self.screen.wrap + u32::from(first_line && indented) + SPACE_SLACK;
+        if fits {
+            line.push(Tok::Char(' '));
+            x += space;
         }
-        *self.lines.last_mut().unwrap() = line;
+        let encoded = self.finish_line(line, x, first_line && indented, pending_space && !fits)?;
+        *self.lines.last_mut().unwrap() = encoded;
         Ok(())
+    }
+
+    /// Encode a finished line. Left to right: `01 indent` on an indented
+    /// line, then the tokens. Right to left (Makebook's layout for code
+    /// pages 1255 and 1256): the tokens reversed, after `01 x` with x the
+    /// screen width less the line's width as Makebook counts it (from 1, or
+    /// from the indent on an indented line: `x` here). When the line's
+    /// closing space didn't fit, Makebook counts the line as full: x = 1.
+    /// Glyphs are numbered in the order they are stored.
+    fn finish_line(&mut self, mut toks: Vec<Tok>, x: u32, indented: bool, dropped_space: bool) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        if self.rtl {
+            let width = if indented { x } else { x + 1 };
+            let pen = if dropped_space { 1 } else { self.screen.width.saturating_sub(width) };
+            out.extend([0x01, pen.min(0xFF) as u8]);
+            toks.reverse();
+        } else if indented {
+            out.extend([0x01, self.indent]);
+        }
+        for t in toks {
+            match t {
+                Tok::Char(c) => self.glyphs.encode(c, &mut out)?,
+                Tok::Code(code) => out.extend(code),
+            }
+        }
+        Ok(out)
+    }
+
+    /// An empty line: just the indent, when `indented`.
+    fn blank_line(&self, indented: bool) -> Vec<u8> {
+        match (self.rtl, indented) {
+            (false, true) => vec![0x01, self.indent],
+            (false, false) => Vec::new(),
+            (true, true) => vec![0x01, (self.screen.width - u32::from(self.indent)) as u8],
+            (true, false) => vec![0x01, (self.screen.width - 1) as u8],
+        }
     }
 }
 
+/// A piece of a line being built: a character, or an engine code.
+enum Tok {
+    Char(char),
+    Code(Vec<u8>),
+}
+
 /// Little-endian u32 writer for the configuration table.
+/// Shape the Arabic letters of each run of characters (a word or piece of
+/// one, or the part of it between codes).
+fn shape_items(items: &[Item]) -> Vec<Item> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut run = Vec::new();
+    for item in items.iter().chain([&Item::Space]) {
+        if let Item::Char(c) = item {
+            run.push(*c);
+            continue;
+        }
+        out.extend(crate::arabic::shape(&run).into_iter().map(Item::Char));
+        run.clear();
+        out.push(item.clone());
+    }
+    out.pop();
+    out
+}
+
 fn put(rom: &mut [u8], field: usize, value: u32) {
     rom[TABLE + field..TABLE + field + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -892,9 +1002,12 @@ pub(crate) fn lay_out<'a>(
     base_dir: &std::path::Path,
     screen: Screen,
     gb: bool,
+    code_page: u16,
 ) -> Result<Layout<'a>, Error> {
     let mut layout = Layout {
         screen,
+        rtl: crate::codepage::is_right_to_left(code_page),
+        arabic: code_page == 1256,
         gb,
         markers: Vec::new(),
         font,
@@ -941,7 +1054,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             template.len()
         )));
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.code_page)?;
     let lines = layout.lines.clone();
     // The title and author are encoded like text (`80 nn` for characters
     // outside ASCII), numbering any new glyphs after the text's.

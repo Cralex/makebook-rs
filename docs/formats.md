@@ -209,6 +209,53 @@ edited source or the compressor bug below).
   in the middle of a source line (`Finn~v`): it is not a volume, but a
   character drawn with the space's bitmap, numbered as a glyph (`80 nn`).
 
+### Right-to-left text (code pages 1255 and 1256)
+
+When Makebook opens a text file it asks for the text's language and code
+page. For Hebrew (1255) and Arabic (1256) it lays text out with a second
+routine (4.92b: 0x4151d0; 0x414470 is the left-to-right one, 0x416160 the
+CJK one). Verified by rebuilding Hebrew and Arabic test books, GB and GBA,
+byte for byte.
+
+- **Wrapping** is the same as left to right: same limits, same long-word
+  cuts, same closing space.
+- **Order.** Each line's characters and codes are stored in reverse, a code
+  (such as a link start) staying whole. There is no bidirectional
+  algorithm: Latin words and digits are reversed too, and brackets are not
+  mirrored.
+- **Position.** Every line starts with `01 x`, x = screen width − the
+  line's width, counted from 1 (or from the indent, on a paragraph's
+  indented first line). If the line's closing space didn't fit, Makebook
+  counts the line as full: x = 1. A blank line that would be just the
+  indent is `01 (W − indent)`.
+- **Link ends.** A link end right after a word's last character moves past
+  the space that follows the word.
+- **Glyphs** are numbered in the order they are stored, as always.
+  Combining glyphs (such as Hebrew points) count as no width.
+- The title and author rows are not reversed.
+
+Arabic text (1256) is also shaped, a piece at a time: Makebook cuts a word
+first (as above), then shapes each piece, and counts its width again from
+the shaped glyphs. Its table (4.92b: 0x4688a0, 16 bytes for each of
+U+0621–U+06D3) gives each letter a joining type (dual, right, transparent,
+none), two flags (joins the letter before, joins the letter after) and its
+isolated, final, initial and medial forms.
+
+- A dual-joining letter takes its medial form if the letter before it
+  joins forward and the letter after it joins back; final if only the one
+  before does; initial if only the one after does. A right-joining letter
+  takes its final form if the letter before joins forward. Vowel marks
+  (U+064B–U+0655) are skipped when finding a letter's neighbours.
+- An unjoined letter keeps its base code; the isolated forms are not used.
+- Then a lam in initial or medial form (U+FEDF, U+FEE0) followed by an alef
+  in final form (U+FE82, FE84, FE88, FE8E), skipping vowel marks, becomes a
+  lam-alef ligature (U+FEF5–U+FEFC); marks between them stay after it.
+- Quirks: alef maksura (U+0649) is dual-joining, with initial and medial
+  forms U+FBE8 and U+FBE9, which Makebook's fonts leave blank. The table's
+  rows for U+06D2 (in code page 1256) and U+06D3 run into the ligature table
+  that follows it, so those letters are never reshaped but count as joining
+  on both sides. The rows for U+0677 and U+06B8 give U+0001 as some forms.
+
 ### Text compression
 
 Compressed blocks (Makebook 4.7 and later) use a Deflate-like scheme:

@@ -139,3 +139,27 @@ fn unusable_picture_is_a_placeholder() {
     let expected: Vec<&[u8]> = vec![b"\x01\x0dA ", b"\x01\x0d", b"\x01\x0d", b"\x01\x0d", b"\x01\x0dB "];
     assert_eq!(lines, expected);
 }
+
+#[test]
+fn right_to_left_lines() {
+    let mut font = Font::new("test", 12);
+    for g in font.glyphs.iter_mut().take(0x80).skip(0x20) {
+        g.width = 6;
+    }
+    for c in ['א', 'ב', 'ג', 'ד'] {
+        font.glyphs[c as usize].width = 6;
+    }
+    // Hebrew: each line reversed, after `01 x`, x = 160 − (13 + 5 × 6 + 6).
+    let opts = Options { code_page: 1255, ..Default::default() };
+    let built = build(&vec![0; 0x20000], &font, "אב גד\n", &opts).unwrap();
+    assert_eq!(built.lines, [vec![0x01, 111, b' ', 0x80, 0, 0x80, 1, b' ', 0x80, 2, 0x80, 3]]);
+
+    // Arabic: lam then alef is shaped into the lam-alef ligature (U+FEFB),
+    // measured with its own width.
+    for (c, w) in [('\u{0644}', 5), ('\u{0627}', 4), ('\u{FEDF}', 7), ('\u{FE8E}', 3), ('\u{FEFB}', 9)] {
+        font.glyphs[c as usize].width = w;
+    }
+    let opts = Options { code_page: 1256, ..Default::default() };
+    let built = build(&vec![0; 0x20000], &font, "\u{0644}\u{0627}\n", &opts).unwrap();
+    assert_eq!(built.lines, [vec![0x01, 160 - 13 - 9 - 6, b' ', 0x80, 0]]);
+}

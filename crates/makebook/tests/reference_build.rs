@@ -34,6 +34,20 @@ fn label(r: &[u8], at: usize, glyphs: &[char]) -> String {
 /// a description of the first difference, if any.
 fn rebuild(template: &[u8], font: &Font, source: &Path, book: &Path) -> Result<(), String> {
     let orig = std::fs::read(book).unwrap();
+    // A right-to-left book (Hebrew or Arabic text) starts every line with
+    // `01 x`: then try both code pages too. So does an LTR book whose lines
+    // are all indented, so try LTR first.
+    let lines = Book::new(&orig).and_then(|b| b.lines()).map_err(|e| e.to_string())?;
+    let ltr = rebuild_with(template, font, source, book, None);
+    if ltr.is_err() && !lines.is_empty() && lines.iter().all(|l| l.first() == Some(&0x01)) {
+        return rebuild_with(template, font, source, book, Some(1255))
+            .or_else(|e| rebuild_with(template, font, source, book, Some(1256)).map_err(|_| e));
+    }
+    ltr
+}
+
+fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, code_page: Option<u16>) -> Result<(), String> {
+    let orig = std::fs::read(book).unwrap();
     let name = &orig[0x100A0..0x100C0];
     let name_len = name.iter().position(|&b| b == 0).unwrap_or(0);
     let theirs = Book::new(&orig).and_then(|b| b.lines()).map_err(|e| e.to_string())?;
@@ -54,9 +68,14 @@ fn rebuild(template: &[u8], font: &Font, source: &Path, book: &Path) -> Result<(
         user_name: String::from_utf8_lossy(&name[..name_len]).into_owned(),
         pad_to_power_of_two: orig.len().is_power_of_two(),
         base_dir: source.parent().unwrap().to_owned(),
+        code_page: code_page.unwrap_or(1252),
         ..Default::default()
     };
-    let text = makebook::codepage::decode_source(&std::fs::read(source).unwrap());
+    let raw = std::fs::read(source).unwrap();
+    let text = match code_page {
+        Some(cp) => makebook::codepage::decode(&raw, cp).unwrap(),
+        None => makebook::codepage::decode_source(&raw),
+    };
     let mut built = build::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
     // Titles use the book's glyph numbers: decode them with the glyphs of a
     // first build.
@@ -101,11 +120,19 @@ fn rebuild_samples_byte_for_byte() {
 #[cfg_attr(debug_assertions, ignore = "slow; run with cargo test --release")]
 fn rebuild_corpus() {
     let dist = root().join("makebook-4.92b");
-    let (Ok(template), Ok(font)) = (std::fs::read(dist.join("book.gba")), std::fs::read(dist.join("Font_12.gbf")))
-    else {
+    let Ok(template) = std::fs::read(dist.join("book.gba")) else { return };
+    // The font with the book's line height (field +0x08); Font_12 if none.
+    let fonts: Vec<Font> = ["Font_12.gbf", "Font_8.gbf", "Font_16.gbf"]
+        .iter()
+        .filter_map(|f| Font::parse(&std::fs::read(dist.join(f)).ok()?).ok())
+        .collect();
+    if fonts.is_empty() {
         return;
+    }
+    let font_for = |book: &Path| -> &Font {
+        let height = std::fs::read(book).ok().and_then(|d| d.get(0x10008).copied());
+        fonts.iter().find(|f| Some(f.height) == height).unwrap_or(&fonts[0])
     };
-    let font = Font::parse(&font).unwrap();
     let mut pairs = Vec::new();
     let mut dirs = vec![root()];
     while let Some(d) = dirs.pop() {
@@ -124,7 +151,7 @@ fn rebuild_corpus() {
     let mut report = Vec::new();
     let mut ok = 0;
     for book in &pairs {
-        match rebuild(&template, &font, &book.with_extension("txt"), book) {
+        match rebuild(&template, font_for(book), &book.with_extension("txt"), book) {
             Ok(()) => ok += 1,
             Err(e) => report.push(format!("{}: {e}", book.strip_prefix(root()).unwrap_or(book).display())),
         }

@@ -174,6 +174,9 @@ pub struct Options {
     pub scroll_language: u8,
     /// Makebook's "Splash Count" (header 0x15B), 0–9.
     pub splash_count: u8,
+    /// Windows code page of the text: see
+    /// [`crate::gba::build::Options::code_page`].
+    pub code_page: u16,
 }
 
 impl Default for Options {
@@ -189,6 +192,7 @@ impl Default for Options {
             ram_size: 0x01,
             scroll_language: 0,
             splash_count: 3,
+            code_page: 1252,
         }
     }
 }
@@ -350,7 +354,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             template.len()
         )));
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true, opts.code_page)?;
     let titles = [encode_row(&mut layout.glyphs, &opts.title1)?, encode_row(&mut layout.glyphs, &opts.title2)?];
 
     // Tokens as Makebook's line reader hands them out: markers before the
