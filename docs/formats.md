@@ -447,9 +447,11 @@ one:
 - A sector with no lines makes no record. The flags are cleared by the
   next record written.
 
-Makebook builds each bank in a buffer it never clears and writes the
-buffer out whole, so the rest of each bank after its last sector holds
-whatever an earlier, fuller bank left there. Our builder writes zeros.
+Makebook builds each bank in a buffer on the stack that it never clears,
+and writes the buffer out whole. So the rest of each bank after its last
+sector holds whatever an earlier, fuller bank left there, or, past that,
+uninitialized stack memory (pointer-like values that change from run to
+run). Our builder writes zeros.
 
 ### Glyph banks
 

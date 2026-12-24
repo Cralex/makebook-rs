@@ -207,9 +207,10 @@ enum Token<'l> {
 struct Filler<'l> {
     tokens: std::iter::Peekable<std::vec::IntoIter<Token<'l>>>,
     titles: [Vec<u8>; 2],
-    /// Makebook builds each bank's sectors in a buffer it never clears, and
-    /// copies the buffer out whole: the rest of a bank holds whatever an
-    /// earlier bank left there. Ours starts out zeroed.
+    /// Makebook builds each bank's sectors in a stack buffer it never
+    /// clears, and copies the buffer out whole: the rest of a bank holds
+    /// whatever an earlier bank left there, or uninitialized memory. Ours
+    /// starts out zeroed.
     temp: Vec<u8>,
     sector: u16,
     /// −1 until the first line.
