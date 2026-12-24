@@ -47,7 +47,11 @@ Early work. What works today:
   characters the book's font lacks. The build lists any character no font
   has, which would show as a blank. Makebook's own fonts fill characters
   they lack with blank glyphs, so it never warned: Font_12, for example,
-  has no Arabic; of Makebook's fonts only Font_16 does.
+  has no Arabic; of Makebook's fonts only Font_16 does. Fallback glyphs
+  are moved to stand on the book font's baseline, but the reader draws
+  only the book font's height, so a taller font's tails can be cut off;
+  the build names the characters that lose pixels. (Font_16's Arabic in a
+  Font_12 book: four letters lose the ends of their tails.)
 - Italics and bold, which Makebook doesn't have: `~*italic~/*` and
   `~**bold~/**`, and with `--markdown`, Markdown's `*italic*`, `_italic_`,
   `**bold**`, `__bold__` and `***both***` too (as in Markdown exports and

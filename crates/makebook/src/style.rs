@@ -90,8 +90,33 @@ impl<'a> Fonts<'a> {
 
     /// The unstyled glyph for a character: from the regular font, or the
     /// first fallback that has it. `None` if no font has it.
+    ///
+    /// A fallback font's glyph is moved up or down to stand on the regular
+    /// font's baseline. The reader draws only the book font's height in
+    /// rows, so a taller fallback can still lose rows: see `cut_off`.
     pub fn base_glyph(&self, c: char) -> Option<Glyph> {
-        std::iter::once(self.regular).chain(self.fallbacks).find_map(|f| f.glyph(c).filter(|g| drawn(c, g)).copied())
+        self.find(c).map(|(g, _)| g)
+    }
+
+    /// Whether a fallback glyph for `c` loses pixels: rows that end up above
+    /// the line or past the book font's height.
+    pub fn cut_off(&self, c: char) -> bool {
+        self.find(c).is_some_and(|(g, lost)| lost || g.rows[usize::from(self.regular.height).min(16)..].iter().any(|&r| r != 0))
+    }
+
+    /// The base glyph, and whether aligning it lost rows.
+    fn find(&self, c: char) -> Option<(Glyph, bool)> {
+        let usable = |f: &Font| f.glyph(c).filter(|g| drawn(c, g)).copied();
+        if let Some(g) = usable(self.regular) {
+            return Some((g, false));
+        }
+        let fallback = self.fallbacks.iter().find_map(|f| usable(f).map(|g| (f, g)))?;
+        let (f, g) = fallback;
+        let shift = match (baseline(self.regular), baseline(f)) {
+            (Some(to), Some(from)) => i32::from(to) - i32::from(from),
+            _ => 0,
+        };
+        Some(shift_rows(&g, shift))
     }
 
     /// The glyph a layout character is drawn with.
@@ -118,6 +143,34 @@ impl<'a> Fonts<'a> {
 /// width: Font_12 has no Arabic, only 4-pixel blanks.)
 fn drawn(c: char, g: &Glyph) -> bool {
     c.is_whitespace() || g.rows.iter().any(|&r| r != 0)
+}
+
+/// The row a font's letters stand on: the bottom row most of its capitals
+/// and digits reach. `None` if it draws none of them.
+pub fn baseline(font: &Font) -> Option<u8> {
+    let mut count = [0u32; 16];
+    for c in ('A'..='Z').chain('0'..='9') {
+        if let Some(bottom) = font.glyph(c).and_then(|g| g.rows.iter().rposition(|&r| r != 0)) {
+            count[bottom] += 1;
+        }
+    }
+    let (row, &n) = count.iter().enumerate().max_by_key(|&(row, &n)| (n, std::cmp::Reverse(row)))?;
+    (n > 0).then_some(row as u8)
+}
+
+/// The glyph moved `shift` rows down (up if negative), and whether rows
+/// with pixels fell off the 16.
+fn shift_rows(g: &Glyph, shift: i32) -> (Glyph, bool) {
+    let mut out = *g;
+    out.rows = [0; 16];
+    let mut lost = false;
+    for (y, &row) in g.rows.iter().enumerate() {
+        match usize::try_from(y as i32 + shift) {
+            Ok(to) if to < 16 => out.rows[to] = row,
+            _ => lost |= row != 0,
+        }
+    }
+    (out, lost)
 }
 
 /// A glyph with no width and no pixels.
@@ -398,5 +451,39 @@ mod tests {
         regular.glyphs[' ' as usize].width = 3;
         let fonts = Fonts { regular: &regular, fallbacks: &[], italic: None, bold: None };
         assert_eq!(fonts.base_glyph(' ').map(|g| g.width), Some(3));
+    }
+
+    #[test]
+    fn fallback_glyphs_stand_on_the_baseline() {
+        // Capitals end on row 9 in the book's font and row 12 in the
+        // fallback, as in Font_12 and Font_16.
+        let letter = |bottom: usize| {
+            let mut g = Glyph { width: 5, ..Default::default() };
+            g.rows[bottom] = 1;
+            g
+        };
+        let mut regular = Font::new("regular", 12);
+        let mut tall = Font::new("tall", 16);
+        for c in ['A', 'B', '1'] {
+            regular.glyphs[c as usize] = letter(9);
+            tall.glyphs[c as usize] = letter(12);
+        }
+        tall.glyphs['Q' as usize] = letter(15);
+        assert_eq!((baseline(&regular), baseline(&tall)), (Some(9), Some(12)));
+        let mut g = letter(12);
+        g.rows[5] = 1;
+        tall.glyphs['x' as usize] = g;
+        let mut g = letter(15);
+        g.rows[1] = 1;
+        tall.glyphs['y' as usize] = g;
+        let fallbacks = [tall];
+        let fonts = Fonts { regular: &regular, fallbacks: &fallbacks, italic: None, bold: None };
+        let rows = |c| fonts.glyph(c).rows.iter().enumerate().filter(|&(_, &r)| r != 0).map(|(y, _)| y).collect::<Vec<_>>();
+        assert_eq!(rows('x'), [2, 9]);
+        assert!(!fonts.cut_off('x'));
+        // Row 1 goes above the line and row 15 below the font's 12 rows.
+        assert_eq!(rows('y'), [12]);
+        assert!(fonts.cut_off('y'));
+        assert!(!fonts.cut_off('A'));
     }
 }

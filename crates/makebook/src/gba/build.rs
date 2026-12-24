@@ -562,11 +562,20 @@ impl Layout<'_> {
             let more = if missing.len() > 20 { format!(" and {} more", missing.len() - 20) } else { String::new() };
             self.warnings.push(format!("no font has {}{more}; they show as blanks (see --fallback-font)", list.join(", ")));
         }
-        let taller: Vec<&str> = fonts.fallbacks.iter().filter(|f| f.height > self.font.height).map(|f| f.name.as_str()).collect();
-        if !taller.is_empty() {
+        let mut cut: Vec<char> = Vec::new();
+        for &c in &self.glyphs.extra {
+            let (c, _) = style::plain(drawn_as(c));
+            if c != TILE && fonts.cut_off(c) && !cut.contains(&c) {
+                cut.push(c);
+            }
+        }
+        if !cut.is_empty() {
+            let list: String = cut.iter().take(40).collect();
+            let more = if cut.len() > 40 { format!(" and {} more", cut.len() - 40) } else { String::new() };
             self.warnings.push(format!(
-                "fallback font {} is taller than the book's font; its glyphs may run into the next line",
-                taller.join(", ")
+                "{} characters from fallback fonts don't fit the book's {}-pixel lines and lose pixels: {list}{more}",
+                cut.len(),
+                self.font.height
             ));
         }
     }
