@@ -24,7 +24,7 @@ enum Command {
 #[derive(Subcommand)]
 enum BookCommand {
     /// Make a GB or GBA book from a text file (the template says which)
-    Build(BuildArgs),
+    Build(Box<BuildArgs>),
     /// Print the lines of a GB or GBA book, with engine codes shown as {xx}
     Text { file: PathBuf },
 }
