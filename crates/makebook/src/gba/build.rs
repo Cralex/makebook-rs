@@ -12,6 +12,7 @@ use super::{ROM_BASE, TABLE};
 use crate::font::{Font, Glyph};
 use crate::midi::{self, Song};
 
+use crate::italic::{self, Fonts, Italics};
 use crate::{Error, Writing};
 
 mod cjk;
@@ -77,6 +78,8 @@ pub struct Options {
     /// chosen when opening the text ([`Writing::from_code_page`]);
     /// [`Writing::detect`] chooses it from the text.
     pub writing: Writing,
+    /// Italic glyphs and markup ([`crate::italic`]); not in Makebook.
+    pub italics: Italics,
     /// Language of the reader's scroll bar (field +0x10): see
     /// [`crate::gb::SCROLL_LANGUAGES`].
     pub scroll_language: u8,
@@ -111,6 +114,7 @@ impl Default for Options {
             instruments: None,
             scroll_language: 0,
             writing: Writing::Western,
+            italics: Italics::default(),
             volume_table_tail: Vec::new(),
             heading_table_tail: Vec::new(),
             keep_unreadable_blocks: false,
@@ -171,6 +175,11 @@ struct Paragraph {
 
 /// Split source text into paragraphs and parse markup.
 /// The markup tag at `chars[i]` (a `~`), and where it ends.
+/// Where the markup code at `i` ends, if there is one.
+pub(crate) fn tag_end(chars: &[char], i: usize) -> Option<usize> {
+    tag_at(chars, i).map(|(_, end)| end)
+}
+
 fn tag_at(chars: &[char], i: usize) -> Option<(Item, usize)> {
     let braced = |i: usize| -> Option<(String, usize)> {
         if chars.get(i) != Some(&'{') {
@@ -456,6 +465,8 @@ pub(crate) struct Layout<'a> {
     /// `~v` and `~c` in text order, with the line they apply to.
     pub markers: Vec<(u32, Marker)>,
     font: &'a Font,
+    /// The italic font, if any.
+    italic_font: Option<&'a Font>,
     indent: u8,
     pub glyphs: Glyphs,
     pub lines: Vec<Vec<u8>>,
@@ -487,10 +498,14 @@ struct Word {
 }
 
 impl Layout<'_> {
+    fn fonts(&self) -> Fonts<'_> {
+        Fonts { regular: self.font, italic: self.italic_font }
+    }
+
     fn width(&self, c: char) -> u32 {
         // Makebook's word reader counts a combining glyph (such as a Hebrew
         // vowel point) as no width.
-        let g: Glyph = self.font.glyph(drawn_as(c)).copied().unwrap_or_default();
+        let g: Glyph = self.fonts().glyph(drawn_as(c));
         if g.combining { 0 } else { u32::from(g.width) }
     }
 
@@ -789,10 +804,14 @@ impl Layout<'_> {
                     // U+0080 to U+00FF into U+FF80–U+FFFF.
                     let at = piece.items.len() - (upto - c);
                     if let Item::Char(ch) = piece.items[at] {
-                        let low = u32::from(ch) & 0xFF;
+                        // (An italic character stays italic.)
+                        let (base, is_italic) = italic::plain(ch);
+                        let low = u32::from(base) & 0xFF;
                         let stored = if low >= 0x80 { 0xFF00 | low } else { low };
-                        if stored != u32::from(ch) {
-                            piece.items[at] = Item::Char(char::from_u32(stored).unwrap_or(ch));
+                        if stored != u32::from(base) {
+                            let stored = char::from_u32(stored).unwrap_or(base);
+                            let stored = if is_italic { italic::italic(stored).unwrap_or(stored) } else { stored };
+                            piece.items[at] = Item::Char(stored);
                         }
                     }
                     // A hyphen follows if the word goes on, and its width is
@@ -1062,6 +1081,7 @@ pub(crate) fn lay_out<'a>(
     screen: Screen,
     gb: bool,
     writing: Writing,
+    italics: &'a Italics,
 ) -> Result<Layout<'a>, Error> {
     let mut layout = Layout {
         screen,
@@ -1069,6 +1089,7 @@ pub(crate) fn lay_out<'a>(
         gb,
         markers: Vec::new(),
         font,
+        italic_font: italics.font.as_ref(),
         indent,
         glyphs: Glyphs::default(),
         lines: Vec::new(),
@@ -1087,11 +1108,12 @@ pub(crate) fn lay_out<'a>(
         warnings: Vec::new(),
         base_dir: base_dir.to_owned(),
     };
+    let italicized = italic::apply(source, italics.markdown, &layout.fonts());
     let replaced;
     let source = if gb {
-        source
+        italicized.as_str()
     } else {
-        replaced = unreadable_pictures_to_newlines(source, base_dir, &mut layout.warnings);
+        replaced = unreadable_pictures_to_newlines(&italicized, base_dir, &mut layout.warnings);
         replaced.as_str()
     };
     if writing.cjk() {
@@ -1123,7 +1145,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             template.len()
         )));
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing, &opts.italics)?;
     let lines = layout.lines.clone();
     // The title and author are encoded like text (`80 nn` for characters
     // outside ASCII), numbering any new glyphs after the text's.
@@ -1230,9 +1252,10 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     align4(&mut rom, 0);
 
     // Glyphs: ASCII 0x20–0x7F, then the extra characters.
+    let fonts = Fonts { regular: font, italic: opts.italics.font.as_ref() };
     { let a = addr(&rom); put(&mut rom, 0x28, a); }
     for c in (0x20u8..=0x7F).map(char::from).chain(layout.glyphs.extra.iter().copied()) {
-        rom.extend(font.glyph(drawn_as(c)).copied().unwrap_or_default().record());
+        rom.extend(fonts.glyph(drawn_as(c)).record());
     }
     align4(&mut rom, 0);
 

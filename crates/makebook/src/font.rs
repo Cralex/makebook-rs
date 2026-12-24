@@ -139,6 +139,26 @@ impl Font {
         self.glyphs.get(c as usize)
     }
 
+    /// Move glyphs: each `(from, to)` pair puts `from`'s glyph at `to`, and
+    /// a `from` that isn't also a `to` is left empty. For example, to turn
+    /// a font that draws italic letters in place of accented ones into an
+    /// italic font. Characters outside the Basic Multilingual Plane are
+    /// ignored.
+    pub fn remap(&mut self, pairs: &[(char, char)]) {
+        let moved: Vec<(usize, Glyph)> =
+            pairs.iter().filter_map(|&(from, to)| Some((to as usize, *self.glyph(from)?))).collect();
+        for &(from, _) in pairs {
+            if let Some(g) = self.glyphs.get_mut(from as usize) {
+                *g = Glyph::default();
+            }
+        }
+        for (to, g) in moved {
+            if let Some(slot) = self.glyphs.get_mut(to) {
+                *slot = g;
+            }
+        }
+    }
+
     /// Parse a v0 or v1 `.gbf` file.
     pub fn parse(data: &[u8]) -> Result<Self, Error> {
         if data.len() < HEADER_LEN || &data[..6] != SIGNATURE {

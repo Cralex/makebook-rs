@@ -177,6 +177,9 @@ pub struct Options {
     /// How the text is laid out: see
     /// [`crate::gba::build::Options::writing`].
     pub writing: crate::Writing,
+    /// Italic glyphs and markup: see
+    /// [`crate::gba::build::Options::italics`].
+    pub italics: crate::italic::Italics,
 }
 
 impl Default for Options {
@@ -193,6 +196,7 @@ impl Default for Options {
             scroll_language: 0,
             splash_count: 3,
             writing: crate::Writing::Western,
+            italics: Default::default(),
         }
     }
 }
@@ -354,7 +358,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             template.len()
         )));
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true, opts.writing)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true, opts.writing, &opts.italics)?;
     let titles = [encode_row(&mut layout.glyphs, &opts.title1)?, encode_row(&mut layout.glyphs, &opts.title2)?];
 
     // Tokens as Makebook's line reader hands them out: markers before the
@@ -404,13 +408,14 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     for c in (0x20u8..=0x7F).map(char::from) {
         glyph_bytes.extend(font.glyph(c).copied().unwrap_or_default().record());
     }
+    let fonts = crate::italic::Fonts { regular: font, italic: opts.italics.font.as_ref() };
     for (n, &c) in layout.glyphs.extra.iter().enumerate() {
         match layout.glyphs.tiles.get(&(n as u8)) {
             Some(bits) => {
                 glyph_bytes.push(16);
                 glyph_bytes.extend(bits);
             }
-            None => glyph_bytes.extend(font.glyph(c).copied().unwrap_or_default().record()),
+            None => glyph_bytes.extend(fonts.glyph(c).record()),
         }
     }
     let font_banks = glyph_bytes.len() / FONT_BANK_BYTES + 1;

@@ -88,6 +88,15 @@ struct BuildArgs {
     /// unchecked)
     #[arg(long)]
     no_compress: bool,
+    /// Font for italics (`~*italic~/*`), drawn at the code points of the
+    /// characters (see `font remap`). Characters it lacks are drawn by
+    /// slanting the regular glyph [default: all slanted]
+    #[arg(long)]
+    italic_font: Option<PathBuf>,
+    /// Also read Markdown's `*italic*` and `_italic_` as italics (bold is
+    /// read as plain text), and `\*` as a literal `*`
+    #[arg(long)]
+    markdown: bool,
     /// Center the title and author lines with leading spaces, as
     /// Makebook's "Centralise Title" button does
     #[arg(long)]
@@ -140,6 +149,20 @@ enum FontCommand {
     },
     /// Convert a font to the current (v1) format
     Convert { input: PathBuf, output: PathBuf },
+    /// Move glyphs to other characters: the nth character of --from goes
+    /// to the nth of --to, and characters of --from not in --to are left
+    /// empty. For example, to make an italic font (for --italic-font) from
+    /// one that draws italics in place of accented letters
+    Remap {
+        input: PathBuf,
+        output: PathBuf,
+        /// Characters whose glyphs move
+        #[arg(long)]
+        from: String,
+        /// Where they go, as many characters as --from
+        #[arg(long)]
+        to: String,
+    },
 }
 
 fn load(path: &PathBuf) -> Result<Font> {
@@ -187,6 +210,13 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::Font(FontCommand::Remap { input, output, from, to }) => {
+            let pairs: Vec<(char, char)> = from.chars().zip(to.chars()).collect();
+            anyhow::ensure!(from.chars().count() == to.chars().count(), "--from and --to must have as many characters");
+            let mut f = load(&input)?;
+            f.remap(&pairs);
+            std::fs::write(&output, f.to_bytes()?).with_context(|| format!("writing {}", output.display()))?;
+        }
         Command::Font(FontCommand::Convert { input, output }) => {
             let f = load(&input)?;
             std::fs::write(&output, f.to_bytes()?).with_context(|| format!("writing {}", output.display()))?;
@@ -208,6 +238,10 @@ fn main() -> Result<()> {
             let title = a.title.unwrap_or(stem);
             let scroll_language = scroll_language(&a.scroll_language)?;
             let gb = is_gb(&template);
+            let italics = makebook::italic::Italics {
+                font: a.italic_font.as_ref().map(load).transpose()?,
+                markdown: a.markdown,
+            };
             let indent = a.indent.unwrap_or_else(|| writing.default_indent(font.height));
             let (title_text, author_text) = if a.center_title {
                 let width = if gb { 160 } else { 240 };
@@ -232,6 +266,7 @@ fn main() -> Result<()> {
                     scroll_language,
                     splash_count: a.splash_count,
                     writing,
+                    italics,
                     indent,
                     cart_type: a.cart_type.unwrap_or(defaults.cart_type),
                     ram_size: a.ram_size.unwrap_or(defaults.ram_size),
@@ -244,7 +279,13 @@ fn main() -> Result<()> {
                 }
                 let output = a.output.unwrap_or_else(|| a.input.with_extension("gb"));
                 std::fs::write(&output, &built.rom).with_context(|| format!("writing {}", output.display()))?;
-                println!("{}: {} lines, {} bytes", output.display(), built.lines.len(), built.rom.len());
+                println!(
+                    "{}: {} lines, {} bytes, {} of 256 glyphs beyond ASCII",
+                    output.display(),
+                    built.lines.len(),
+                    built.rom.len(),
+                    built.glyphs.len()
+                );
                 return Ok(());
             }
             let cart_title = a.cart_title.unwrap_or_else(|| {
@@ -267,6 +308,7 @@ fn main() -> Result<()> {
                 author: author_text,
                 scroll_language,
                 writing,
+                italics,
                 indent,
                 user_name: a.user_name,
                 newlines_per_paragraph: usize::from(a.newlines),
@@ -282,7 +324,13 @@ fn main() -> Result<()> {
             }
             let output = a.output.unwrap_or_else(|| a.input.with_extension("gba"));
             std::fs::write(&output, &built.rom).with_context(|| format!("writing {}", output.display()))?;
-            println!("{}: {} lines, {} bytes", output.display(), built.lines.len(), built.rom.len());
+            println!(
+                    "{}: {} lines, {} bytes, {} of 256 glyphs beyond ASCII",
+                    output.display(),
+                    built.lines.len(),
+                    built.rom.len(),
+                    built.glyphs.len()
+                );
         }
         Command::Book(BookCommand::Text { file }) => {
             let rom = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;

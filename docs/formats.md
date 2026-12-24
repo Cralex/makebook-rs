@@ -652,3 +652,8 @@ Tags in the source text (4.92b; a GB book drops the link and song tags):
 
 Older versions also used `~~` for a chapter. Placement inside a paragraph
 matters; see the layout rules above.
+
+Our builder adds `~*` … `~/*` for italics, which Makebook doesn't have
+(it shows them as text). Italic characters are glyphs of their own in the
+book's table (`80 nn`), from an italic font or slanted; see
+`crates/makebook/src/italic.rs`.

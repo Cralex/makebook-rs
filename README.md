@@ -41,6 +41,13 @@ Early work. What works today:
   western, hebrew, arabic, japanese, chinese or korean) comes from the
   script most of the text is in. `--code-page` and `--writing` override
   them; `--code-page` alone sets both, as in Makebook.
+- Italics, which Makebook doesn't have: `~*italic~/*`, and with
+  `--markdown`, `*italic*` and `_italic_` too (as in Markdown exports and
+  Project Gutenberg texts). Each italic character is a glyph of its own,
+  from an italic font (`--italic-font`), or else the regular glyph
+  slanted. A character that looks the same in italics (such as a comma)
+  stays regular, so it doesn't use one of a book's 256 glyphs beyond
+  ASCII. The build reports how many of them a book uses.
 
 Planned:
 
@@ -68,6 +75,14 @@ cargo run --release -- book build mybook.txt --template book.gb --font Font_16.g
 # would have laid out right to left:
 cargo run --release -- book build old.txt --code-page 1251 ...
 cargo run --release -- book build ascii.txt --writing hebrew ...
+# Italics from Markdown, drawn with an italic font:
+cargo run --release -- book build mybook.txt --template book.gba --font Font_12.gbf \
+    --markdown --italic-font Font_12_italic.gbf
+# An italic font from one that draws italics in place of À–ÿ, such as
+# https://github.com/Cralex/Gameboy-Book-Reader-Combo-Font:
+cargo run --release -- font remap Font_12_w_italics1.gbf Font_12_italic.gbf \
+    --from "ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ" \
+    --to "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz1234567890!?"
 cargo run -- book text mybook.gba
 cargo run -- font info Font_12.gbf
 cargo run -- font show Font_12.gbf "Hello"
