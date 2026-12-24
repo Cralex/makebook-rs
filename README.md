@@ -27,7 +27,7 @@ Early work. What works today:
   links or songs. Books rebuild byte for byte the same as Makebook's, apart
   from leftover bytes at the end of each bank (see `docs/formats.md`).
 
-Not yet: right-to-left and CJK text.
+Not yet: right-to-left (Hebrew, Arabic) and CJK text; right-to-left is in progress.
 
 Planned:
 
@@ -40,6 +40,9 @@ Planned:
    misread, System Exclusive skipped from the wrong place, 32-bit overflow on
    long gaps, missing zero groups in long delta times; see
    `docs/formats.md`), keeping the compatible conversion as the default.
+5. Accept more picture files than Makebook does (GB pictures of any width or
+   height, other BMP types, converting colour to 1 bit), as an option beside
+   Makebook's checks.
 
 ## Usage
 
