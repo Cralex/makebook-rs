@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use makebook::gba::{build, Book};
-use makebook::Font;
+use makebook::{codepage, Font, Writing};
 
 fn root() -> PathBuf {
     std::env::var_os("MAKEBOOK_REFERENCE")
@@ -31,16 +31,18 @@ fn label(r: &[u8], at: usize, glyphs: &[char]) -> String {
 }
 
 /// Rebuild `book` from `source` with the settings recorded in it. Returns
-/// a description of the first difference, if any.
-fn rebuild(template: &[u8], fonts: &[&Font], source: &Path, book: &Path) -> Result<(), String> {
+/// whether the detected reading of the source did it, or a description of
+/// the first difference.
+fn rebuild(template: &[u8], fonts: &[&Font], source: &Path, book: &Path) -> Result<bool, String> {
     // Settings the book doesn't record: the font (of the book's height),
-    // the code page and the newlines that end a paragraph. Report the difference found furthest into the book.
+    // the encoding and writing, and the newlines that end a paragraph.
+    // Report the difference found furthest into the book.
     let mut best: Option<String> = None;
-    for cp in code_pages(source) {
+    for (text, writing, detected) in readings(source) {
         for font in fonts {
             for npp in [2, 1] {
-                match rebuild_with(template, font, source, book, npp, cp) {
-                    Ok(()) => return Ok(()),
+                match rebuild_with(template, font, source, book, npp, &text, writing) {
+                    Ok(()) => return Ok(detected),
                     Err(e) => best = Some(match best { Some(b) => furthest(b, e), None => e }),
                 }
             }
@@ -49,18 +51,27 @@ fn rebuild(template: &[u8], fonts: &[&Font], source: &Path, book: &Path) -> Resu
     Err(best.unwrap_or_else(|| "no font of the book's height".into()))
 }
 
-/// Code pages to try for a source: as UTF-8 or 1252 first, then the
-/// right-to-left and CJK pages (an ASCII text can be built with any of
-/// them, with different results).
-fn code_pages(_source: &Path) -> [Option<u16>; 7] {
-    [None, Some(1255), Some(1256), Some(932), Some(936), Some(949), Some(950)]
+/// Ways to read a source, each a text and a writing: first as detected
+/// (the encoding guessed and the writing chosen from the text), then as
+/// UTF-8 or 1252, then in each code page that changes the layout (an
+/// ASCII text can be built with any of them, with different results). The
+/// flag marks the detected reading.
+fn readings(source: &Path) -> Vec<(String, Writing, bool)> {
+    let raw = std::fs::read(source).unwrap();
+    let (text, _) = codepage::decode_auto(&raw);
+    let writing = Writing::detect(&text);
+    let mut out = vec![(text, writing, true), (codepage::decode_source(&raw), Writing::Western, false)];
+    for cp in [1255, 1256, 932, 936, 949, 950] {
+        out.push((codepage::decode(&raw, cp).unwrap(), Writing::from_code_page(cp), false));
+    }
+    out
 }
 
 /// The indent the book was made with: the x of its first `01 x` line, for
 /// a left-to-right book (Makebook's default depends on the font selected
 /// when the text was opened, which needn't be the book's).
-fn book_indent<'a>(mut lines: impl Iterator<Item = &'a [u8]>, code_page: Option<u16>) -> Option<u8> {
-    if code_page.is_some_and(makebook::codepage::is_right_to_left) {
+fn book_indent<'a>(mut lines: impl Iterator<Item = &'a [u8]>, writing: Writing) -> Option<u8> {
+    if writing.right_to_left() {
         return None;
     }
     lines.find_map(|l| if l.first() == Some(&0x01) && l.get(1).is_some_and(|&x| x > 0) { l.get(1).copied() } else { None })
@@ -77,7 +88,16 @@ fn furthest(a: String, b: String) -> String {
     if rank(&b) > rank(&a) { b } else { a }
 }
 
-fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, npp: usize, code_page: Option<u16>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn rebuild_with(
+    template: &[u8],
+    font: &Font,
+    source: &Path,
+    book: &Path,
+    npp: usize,
+    text: &str,
+    writing: Writing,
+) -> Result<(), String> {
     let orig = std::fs::read(book).unwrap();
     let name = &orig[0x100A0..0x100C0];
     let name_len = name.iter().position(|&b| b == 0).unwrap_or(0);
@@ -105,25 +125,20 @@ fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, npp: u
         user_name: String::from_utf8_lossy(&name[..name_len]).into_owned(),
         pad_to_power_of_two: orig.len().is_power_of_two(),
         base_dir: source.parent().unwrap().to_owned(),
-        code_page: code_page.unwrap_or(1252),
-        indent: book_indent(theirs.iter().flatten().map(|l| &l[..]), code_page).unwrap_or_else(|| makebook::codepage::default_indent(code_page.unwrap_or(1252), font.height)),
+        writing,
+        indent: book_indent(theirs.iter().flatten().map(|l| &l[..]), writing).unwrap_or_else(|| writing.default_indent(font.height)),
         instruments: std::fs::read(root().join("makebook-4.92b/midiinst.dat")).ok(),
         keep_unreadable_blocks: true,
         newlines_per_paragraph: npp,
         ..Default::default()
     };
-    let raw = std::fs::read(source).unwrap();
-    let text = match code_page {
-        Some(cp) => makebook::codepage::decode(&raw, cp).unwrap(),
-        None => makebook::codepage::decode_source(&raw),
-    };
-    let mut built = build::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
+    let mut built = build::build(template, font, text, &opts).map_err(|e| e.to_string())?;
     // Titles use the book's glyph numbers: decode them with the glyphs of a
     // first build.
     if orig[0x10100..0x10300].contains(&0x80) {
         opts.title = label(&orig, 0x10100, &built.glyphs);
         opts.author = label(&orig, 0x10200, &built.glyphs);
-        built = build::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
+        built = build::build(template, font, text, &opts).map_err(|e| e.to_string())?;
     }
     let theirs = theirs.unwrap_or_else(|| built.lines.clone());
     if let Some(n) = built.lines.iter().zip(&theirs).position(|(a, b)| a != b) {
@@ -141,7 +156,7 @@ fn rebuild_with(template: &[u8], font: &Font, source: &Path, book: &Path, npp: u
     let Some(i) = differs(&built.rom) else { return Ok(()) };
     // The book may have been made with "Compress text" unchecked.
     opts.compress_text = false;
-    let plain = build::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
+    let plain = build::build(template, font, text, &opts).map_err(|e| e.to_string())?;
     match differs(&plain.rom) {
         Some(_) => Err(format!("byte {i:#x} differs")),
         None => Ok(()),
@@ -198,16 +213,27 @@ fn rebuild_corpus() {
     }
     pairs.sort();
     let mut report = Vec::new();
+    let mut undetected = Vec::new();
     let mut ok = 0;
     for book in &pairs {
+        let name = book.strip_prefix(root()).unwrap_or(book).display();
         match rebuild(&template, &fonts_for(book), &book.with_extension("txt"), book) {
-            Ok(()) => ok += 1,
-            Err(e) => report.push(format!("{}: {e}", book.strip_prefix(root()).unwrap_or(book).display())),
+            Ok(detected) => {
+                ok += 1;
+                if !detected {
+                    undetected.push(name.to_string());
+                }
+            }
+            Err(e) => report.push(format!("{name}: {e}")),
         }
     }
     eprintln!("rebuilt {ok}/{} books byte for byte", pairs.len());
     for r in &report {
         eprintln!("  {r}");
+    }
+    eprintln!("{} of them with the detected encoding and writing; the others:", ok - undetected.len());
+    for u in &undetected {
+        eprintln!("  {u}");
     }
     // Known, explained differences are listed in docs/formats.md; this test
     // reports rather than fails so new samples can be examined.

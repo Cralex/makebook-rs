@@ -150,7 +150,7 @@ fn right_to_left_lines() {
         font.glyphs[c as usize].width = 6;
     }
     // Hebrew: each line reversed, after `01 x`, x = 160 − (13 + 5 × 6 + 6).
-    let opts = Options { code_page: 1255, ..Default::default() };
+    let opts = Options { writing: makebook::Writing::Hebrew, ..Default::default() };
     let built = build(&vec![0; 0x20000], &font, "אב גד\n", &opts).unwrap();
     assert_eq!(built.lines, [vec![0x01, 111, b' ', 0x80, 0, 0x80, 1, b' ', 0x80, 2, 0x80, 3]]);
 
@@ -159,7 +159,7 @@ fn right_to_left_lines() {
     for (c, w) in [('\u{0644}', 5), ('\u{0627}', 4), ('\u{FEDF}', 7), ('\u{FE8E}', 3), ('\u{FEFB}', 9)] {
         font.glyphs[c as usize].width = w;
     }
-    let opts = Options { code_page: 1256, ..Default::default() };
+    let opts = Options { writing: makebook::Writing::Arabic, ..Default::default() };
     let built = build(&vec![0; 0x20000], &font, "\u{0644}\u{0627}\n", &opts).unwrap();
     assert_eq!(built.lines, [vec![0x01, 160 - 13 - 9 - 6, b' ', 0x80, 0]]);
 }

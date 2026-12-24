@@ -29,13 +29,18 @@ Early work. What works today:
   layout, chapters and volumes, and 1-bit BMP pictures. GB books have no
   links or songs. Books rebuild byte for byte the same as Makebook's, apart
   from leftover bytes at the end of each bank (see `docs/formats.md`).
-- Right-to-left text (Hebrew and Arabic, code pages 1255 and 1256), laid
-  out as Makebook does: lines reversed and right-aligned, Arabic letters
-  shaped. Give `--code-page 1255` or `--code-page 1256`, also for a UTF-8
-  file.
-- CJK text (Japanese, Chinese and Korean, code pages 932, 936, 949 and
-  950), laid out as Makebook does: lines broken at any character, with its
-  line-break rules for punctuation. Give the code page with `--code-page`.
+- Right-to-left text (Hebrew and Arabic), laid out as Makebook does:
+  lines reversed and right-aligned, Arabic letters shaped.
+- CJK text (Japanese, Chinese and Korean), laid out as Makebook does: lines
+  broken at any character, with its line-break rules for punctuation.
+- No encodings to manage. Makebook asks for a code page when it opens a
+  text, and that code page also decides the layout: Hebrew is right to left
+  only when read as 1255. Here, the encoding and the layout are separate,
+  and both are worked out from the text. UTF-8 and UTF-16 are read as
+  they are, and an older encoding is guessed. The layout (the "writing":
+  western, hebrew, arabic, japanese, chinese or korean) comes from the
+  script most of the text is in. `--code-page` and `--writing` override
+  them; `--code-page` alone sets both, as in Makebook.
 
 Planned:
 
@@ -59,6 +64,10 @@ cargo run --release -- book build mybook.txt --template book.gba --font Font_12.
     --title "My Book" --author "by Me"
 cargo run --release -- book build mybook.txt --template book.gb --font Font_16.gbf \
     --title "My Book" --author "by Me"
+# A text in an encoding the guess gets wrong, or an ASCII text Makebook
+# would have laid out right to left:
+cargo run --release -- book build old.txt --code-page 1251 ...
+cargo run --release -- book build ascii.txt --writing hebrew ...
 cargo run -- book text mybook.gba
 cargo run -- font info Font_12.gbf
 cargo run -- font show Font_12.gbf "Hello"
@@ -75,7 +84,8 @@ contains it) and run `cargo test`. The tests skip when the files are missing.
 `cargo test --release` also runs slower tests over every book under
 `reference/`: it recompresses every text block, and it rebuilds each book
 that has its `.txt` source next to it and compares the result byte for
-byte.
+byte. It also reports which books needed settings other than the detected
+encoding and writing.
 
 ## Formats
 

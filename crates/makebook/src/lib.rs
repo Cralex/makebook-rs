@@ -10,8 +10,10 @@ pub mod font;
 pub mod gb;
 pub mod gba;
 pub mod midi;
+pub mod writing;
 
 pub use font::{Font, Glyph};
+pub use writing::Writing;
 
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]

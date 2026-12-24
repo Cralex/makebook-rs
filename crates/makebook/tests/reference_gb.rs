@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use makebook::gb::{self, Book, BANK};
-use makebook::Font;
+use makebook::{codepage, Font, Writing};
 
 fn root() -> PathBuf {
     std::env::var_os("MAKEBOOK_REFERENCE")
@@ -34,18 +34,18 @@ fn row(b: &[u8], glyphs: &[char]) -> String {
 
 /// Rebuild with two newlines a paragraph, Makebook's default, then with one
 /// ("Reduce Sequence of NewLines" unchecked) if the lines differ.
-fn rebuild(template: &[u8], fonts: &[(u8, Font)], source: &Path, book: &Path) -> Result<(), String> {
+fn rebuild(template: &[u8], fonts: &[(u8, Font)], source: &Path, book: &Path) -> Result<bool, String> {
     // Settings the book doesn't record: the font (of the book's height), the
-    // code page and newlines a paragraph. Report the difference found
+    // encoding and writing, and newlines a paragraph. Report the difference found
     // furthest into the book.
     let orig = std::fs::read(book).map_err(|e| e.to_string())?;
     Book::new(&orig).and_then(|b| b.lines()).map_err(|e| format!("not a 4.92 GB book: {e}"))?;
     let mut best: Option<String> = None;
-    for cp in code_pages(source) {
+    for (text, writing, detected) in readings(source) {
         for (_, font) in fonts.iter().filter(|(h, _)| *h == orig[0x151]) {
             for npp in [2, 1] {
-                match rebuild_with(template, font, source, book, npp, cp) {
-                    Ok(()) => return Ok(()),
+                match rebuild_with(template, font, source, book, npp, &text, writing) {
+                    Ok(()) => return Ok(detected),
                     Err(e) => {
                         let retry = e.starts_with("line ") || e.contains(" lines, ");
                         best = Some(match best { Some(b) => furthest(b, e), None => e });
@@ -60,18 +60,27 @@ fn rebuild(template: &[u8], fonts: &[(u8, Font)], source: &Path, book: &Path) ->
     Err(best.unwrap_or_else(|| "no font of the book's height".into()))
 }
 
-/// Code pages to try for a source: as UTF-8 or 1252 first, then the
-/// right-to-left and CJK pages (an ASCII text can be built with any of
-/// them, with different results).
-fn code_pages(_source: &Path) -> [Option<u16>; 7] {
-    [None, Some(1255), Some(1256), Some(932), Some(936), Some(949), Some(950)]
+/// Ways to read a source, each a text and a writing: first as detected
+/// (the encoding guessed and the writing chosen from the text), then as
+/// UTF-8 or 1252, then in each code page that changes the layout (an
+/// ASCII text can be built with any of them, with different results). The
+/// flag marks the detected reading.
+fn readings(source: &Path) -> Vec<(String, Writing, bool)> {
+    let raw = std::fs::read(source).unwrap();
+    let (text, _) = codepage::decode_auto(&raw);
+    let writing = Writing::detect(&text);
+    let mut out = vec![(text, writing, true), (codepage::decode_source(&raw), Writing::Western, false)];
+    for cp in [1255, 1256, 932, 936, 949, 950] {
+        out.push((codepage::decode(&raw, cp).unwrap(), Writing::from_code_page(cp), false));
+    }
+    out
 }
 
 /// The indent the book was made with: the x of its first `01 x` line, for
 /// a left-to-right book (Makebook's default depends on the font selected
 /// when the text was opened, which needn't be the book's).
-fn book_indent<'a>(mut lines: impl Iterator<Item = &'a [u8]>, code_page: Option<u16>) -> Option<u8> {
-    if code_page.is_some_and(makebook::codepage::is_right_to_left) {
+fn book_indent<'a>(mut lines: impl Iterator<Item = &'a [u8]>, writing: Writing) -> Option<u8> {
+    if writing.right_to_left() {
         return None;
     }
     lines.find_map(|l| if l.first() == Some(&0x01) && l.get(1).is_some_and(|&x| x > 0) { l.get(1).copied() } else { None })
@@ -94,28 +103,24 @@ fn rebuild_with(
     source: &Path,
     book: &Path,
     npp: usize,
-    code_page: Option<u16>,
+    text: &str,
+    writing: Writing,
 ) -> Result<(), String> {
     let orig = std::fs::read(book).map_err(|e| e.to_string())?;
     let theirs = Book::new(&orig).map_err(|e| format!("not a 4.92 GB book: {e}"))?;
-    let raw = std::fs::read(source).unwrap();
-    let text = match code_page {
-        Some(cp) => makebook::codepage::decode(&raw, cp).unwrap(),
-        None => makebook::codepage::decode_source(&raw),
-    };
     let lines = theirs.lines().map_err(|e| e.to_string())?;
     let mut opts = gb::Options {
         cart_title: String::from_utf8_lossy(&orig[0x134..0x143]).trim_end_matches('\0').to_owned(),
         base_dir: source.parent().unwrap().to_owned(),
         newlines_per_paragraph: npp,
-        code_page: code_page.unwrap_or(1252),
-        indent: book_indent(lines.iter().map(|(_, l)| &l[..]), code_page).unwrap_or_else(|| makebook::codepage::default_indent(code_page.unwrap_or(1252), font.height)),
+        writing,
+        indent: book_indent(lines.iter().map(|(_, l)| &l[..]), writing).unwrap_or_else(|| writing.default_indent(font.height)),
         ..Default::default()
     };
-    let first = gb::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
+    let first = gb::build(template, font, text, &opts).map_err(|e| e.to_string())?;
     opts.title1 = row(&lines[0].1, &first.glyphs);
     opts.title2 = row(&lines[1].1, &first.glyphs);
-    let built = gb::build(template, font, &text, &opts).map_err(|e| e.to_string())?;
+    let built = gb::build(template, font, text, &opts).map_err(|e| e.to_string())?;
     let ours = Book::new(&built.rom).unwrap();
     let our_lines = ours.lines().unwrap();
     if let Some(i) = (0..lines.len().min(our_lines.len())).find(|&i| lines[i] != our_lines[i]) {
@@ -178,10 +183,16 @@ fn rebuild_gb_corpus() {
     let (mut ok, mut tried) = (0, 0);
     let mut report = Vec::new();
     let mut skipped = Vec::new();
+    let mut undetected = Vec::new();
     for book in &pairs {
         let name = book.strip_prefix(root()).unwrap_or(book).display().to_string();
         match rebuild(&template, &fonts, &book.with_extension("txt"), book) {
-            Ok(()) => ok += 1,
+            Ok(detected) => {
+                ok += 1;
+                if !detected {
+                    undetected.push(name);
+                }
+            }
             // Books from older Makebooks (2.3b) are another format.
             Err(e) if e.starts_with("not a 4.92") => {
                 skipped.push(name);
@@ -194,5 +205,9 @@ fn rebuild_gb_corpus() {
     eprintln!("rebuilt {ok}/{tried} GB books (skipped, older format: {})", skipped.join(", "));
     for r in &report {
         eprintln!("  {r}");
+    }
+    eprintln!("{} of them with the detected encoding and writing; the others:", ok - undetected.len());
+    for u in &undetected {
+        eprintln!("  {u}");
     }
 }

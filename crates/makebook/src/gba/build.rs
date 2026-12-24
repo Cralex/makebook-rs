@@ -12,7 +12,7 @@ use super::{ROM_BASE, TABLE};
 use crate::font::{Font, Glyph};
 use crate::midi::{self, Song};
 
-use crate::Error;
+use crate::{Error, Writing};
 
 mod cjk;
 
@@ -73,10 +73,10 @@ pub struct Options {
     /// Makebook's `midiinst.dat` (instrument table and samples), added to
     /// books with songs.
     pub instruments: Option<Vec<u8>>,
-    /// Windows code page of the text, as chosen when Makebook opens it.
-    /// 1255 (Hebrew) and 1256 (Arabic) lay lines out right to left, and
-    /// 1256 also shapes Arabic letters ([`crate::arabic`]).
-    pub code_page: u16,
+    /// How the text is laid out. Makebook takes it from the code page
+    /// chosen when opening the text ([`Writing::from_code_page`]);
+    /// [`Writing::detect`] chooses it from the text.
+    pub writing: Writing,
     /// Language of the reader's scroll bar (field +0x10): see
     /// [`crate::gb::SCROLL_LANGUAGES`].
     pub scroll_language: u8,
@@ -110,7 +110,7 @@ impl Default for Options {
             base_dir: PathBuf::from("."),
             instruments: None,
             scroll_language: 0,
-            code_page: 1252,
+            writing: Writing::Western,
             volume_table_tail: Vec::new(),
             heading_table_tail: Vec::new(),
             keep_unreadable_blocks: false,
@@ -449,12 +449,8 @@ pub(crate) enum Marker {
 /// Lays paragraphs out into engine lines.
 pub(crate) struct Layout<'a> {
     screen: Screen,
-    /// Right-to-left lines (Makebook's layout for Hebrew and Arabic text).
-    rtl: bool,
-    /// Shape Arabic letters (code page 1256).
-    arabic: bool,
-    /// The text's code page (CJK pages have their own layout).
-    code_page: u16,
+    /// Right-to-left lines, Arabic letters joined, or CJK line breaking.
+    writing: Writing,
     /// Laying out for the GB reader (no links, pictures or songs).
     gb: bool,
     /// `~v` and `~c` in text order, with the line they apply to.
@@ -878,7 +874,7 @@ impl Layout<'_> {
                 pieces.into_iter().enumerate().map(move |(i, p)| (p, i + 1 < n || space_after))
             })
             .collect();
-        if self.arabic {
+        if self.writing == Writing::Arabic {
             // Makebook shapes each piece after cutting and counts its width
             // again from the shaped glyphs.
             for (word, _) in &mut words {
@@ -886,7 +882,7 @@ impl Layout<'_> {
                 word.width = word.items.iter().map(|i| if let Item::Char(c) = i { self.width(*c) } else { 0 }).sum();
             }
         }
-        if self.rtl {
+        if self.writing.right_to_left() {
             // Right to left, codes after a word's last character (such as a
             // link end) come after the space that follows it.
             for i in 0..words.len().saturating_sub(1) {
@@ -973,7 +969,7 @@ impl Layout<'_> {
     /// Glyphs are numbered in the order they are stored.
     fn finish_line(&mut self, mut toks: Vec<Tok>, x: u32, indented: bool, dropped_space: bool) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
-        if self.rtl {
+        if self.writing.right_to_left() {
             let width = if indented { x } else { x + 1 };
             let pen = if dropped_space { 1 } else { self.screen.width.saturating_sub(width) };
             out.extend([0x01, pen.min(0xFF) as u8]);
@@ -992,7 +988,7 @@ impl Layout<'_> {
 
     /// An empty line: just the indent, when `indented`.
     fn blank_line(&self, indented: bool) -> Vec<u8> {
-        match (self.rtl, indented) {
+        match (self.writing.right_to_left(), indented) {
             (false, true) => vec![0x01, self.indent],
             (false, false) => Vec::new(),
             (true, true) => vec![0x01, (self.screen.width - u32::from(self.indent)) as u8],
@@ -1065,13 +1061,11 @@ pub(crate) fn lay_out<'a>(
     base_dir: &std::path::Path,
     screen: Screen,
     gb: bool,
-    code_page: u16,
+    writing: Writing,
 ) -> Result<Layout<'a>, Error> {
     let mut layout = Layout {
         screen,
-        rtl: crate::codepage::is_right_to_left(code_page),
-        arabic: code_page == 1256,
-        code_page,
+        writing,
         gb,
         markers: Vec::new(),
         font,
@@ -1100,7 +1094,7 @@ pub(crate) fn lay_out<'a>(
         replaced = unreadable_pictures_to_newlines(source, base_dir, &mut layout.warnings);
         replaced.as_str()
     };
-    if matches!(code_page, 932 | 936 | 949 | 950) {
+    if writing.cjk() {
         layout.cjk(source, newlines_per_paragraph)?;
         return Ok(layout);
     }
@@ -1129,7 +1123,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             template.len()
         )));
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.code_page)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing)?;
     let lines = layout.lines.clone();
     // The title and author are encoded like text (`80 nn` for characters
     // outside ASCII), numbering any new glyphs after the text's.

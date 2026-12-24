@@ -31,13 +31,21 @@ enum BookCommand {
 
 #[derive(clap::Args)]
 struct BuildArgs {
-    /// Source text (UTF-8, or in the code page given by --code-page)
+    /// Source text, in any encoding: UTF-8 and UTF-16 are recognised, and
+    /// an older encoding is guessed (see --code-page)
     input: PathBuf,
     /// Windows code page of the source text, as Makebook asks for when
-    /// opening a file (874, 932, 936, 949, 950, 1250-1258). A UTF-8 file
-    /// is read as UTF-8 whatever this says
-    #[arg(long, default_value_t = 1252)]
-    code_page: u16,
+    /// opening a file (874, 932, 936, 949, 950, 1250-1258), for when the
+    /// guess is wrong. It also sets the writing, as in Makebook. A UTF-8
+    /// file is read as UTF-8 whatever this says [default: guessed]
+    #[arg(long)]
+    code_page: Option<u16>,
+    /// How to lay out the text: western, hebrew (right to left), arabic
+    /// (right to left, letters joined), japanese, chinese or korean (lines
+    /// broken at any character) [default: from the code page if given,
+    /// otherwise from the script most of the text is in]
+    #[arg(long)]
+    writing: Option<makebook::Writing>,
     /// Output ROM [default: the input with the extension .gb or .gba]
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -66,8 +74,8 @@ struct BuildArgs {
     /// Name written to the GBA user name field
     #[arg(long, default_value = "")]
     user_name: String,
-    /// Paragraph indent in pixels [default: 13; for Chinese (code pages 936
-    /// and 950), the font's height × 2 + 3, as Makebook sets it]
+    /// Paragraph indent in pixels [default: 13; for Chinese writing
+    /// (code pages 936 and 950), the font's height × 2 + 3, as Makebook sets it]
     #[arg(long)]
     indent: Option<u8>,
     /// Newlines that end a paragraph (1 or 2)
@@ -187,12 +195,20 @@ fn main() -> Result<()> {
             let template = std::fs::read(&a.template).with_context(|| format!("reading {}", a.template.display()))?;
             let font = load(&a.font)?;
             let raw = std::fs::read(&a.input).with_context(|| format!("reading {}", a.input.display()))?;
-            let source = decode(&raw, a.code_page)?;
+            let (source, writing) = match a.code_page {
+                Some(cp) => (decode(&raw, cp)?, a.writing.unwrap_or(makebook::Writing::from_code_page(cp))),
+                None => {
+                    let (source, detected) = makebook::codepage::decode_auto(&raw);
+                    let writing = a.writing.unwrap_or_else(|| makebook::Writing::detect(&source));
+                    eprintln!("read as {detected}, laid out as {writing} (--code-page and --writing change these)");
+                    (source, writing)
+                }
+            };
             let stem = a.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let title = a.title.unwrap_or(stem);
             let scroll_language = scroll_language(&a.scroll_language)?;
             let gb = is_gb(&template);
-            let indent = a.indent.unwrap_or_else(|| makebook::codepage::default_indent(a.code_page, font.height));
+            let indent = a.indent.unwrap_or_else(|| writing.default_indent(font.height));
             let (title_text, author_text) = if a.center_title {
                 let width = if gb { 160 } else { 240 };
                 // Makebook leaves a GB book's second line alone when the
@@ -215,7 +231,7 @@ fn main() -> Result<()> {
                     title2: author_text,
                     scroll_language,
                     splash_count: a.splash_count,
-                    code_page: a.code_page,
+                    writing,
                     indent,
                     cart_type: a.cart_type.unwrap_or(defaults.cart_type),
                     ram_size: a.ram_size.unwrap_or(defaults.ram_size),
@@ -250,7 +266,7 @@ fn main() -> Result<()> {
                 title: title_text,
                 author: author_text,
                 scroll_language,
-                code_page: a.code_page,
+                writing,
                 indent,
                 user_name: a.user_name,
                 newlines_per_paragraph: usize::from(a.newlines),

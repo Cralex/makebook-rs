@@ -6,6 +6,7 @@
 //! or two down to the next line.
 
 use super::{tag_at, Error, Item, Layout};
+use crate::Writing;
 
 /// May not start a line: closing brackets and quotes, sentence marks,
 /// small kana (4.92b: 0x416e80).
@@ -172,7 +173,7 @@ impl Layout<'_> {
         }
 
         let limit = self.screen.width - 1;
-        let korean = self.code_page == 949;
+        let korean = self.writing == Writing::Korean;
         loop {
             let token = st.tokens[st.at].clone();
             st.at += 1;
@@ -263,15 +264,16 @@ impl Layout<'_> {
 mod tests {
     use super::super::{lay_out, GBA_SCREEN};
     use crate::font::Font;
+    use crate::Writing::{self, Japanese, Korean};
 
-    /// Lines of `text` laid out as `code_page`, each as text: a glyph
+    /// Lines of `text` laid out as `writing`, each as text: a glyph
     /// `80 nn` shown as the character it was made from, `01 x` as `|x|`.
-    fn lines(text: &str, code_page: u16) -> Vec<String> {
+    fn lines(text: &str, writing: Writing) -> Vec<String> {
         let mut font = Font::new("test", 12);
         for (i, g) in font.glyphs.iter_mut().enumerate() {
             g.width = if i < 0x80 { 6 } else { 13 };
         }
-        let layout = lay_out(&font, text, 2, 13, std::path::Path::new("."), GBA_SCREEN, false, code_page).unwrap();
+        let layout = lay_out(&font, text, 2, 13, std::path::Path::new("."), GBA_SCREEN, false, writing).unwrap();
         layout
             .lines
             .iter()
@@ -296,11 +298,11 @@ mod tests {
         // An indented line holds 17 characters (13 + 17 × 13 < 239). "。"
         // may not start a line, so "い" goes down with it.
         let a16 = "あ".repeat(16);
-        assert_eq!(lines(&format!("{a16}い。"), 932), [format!("|13|{a16}"), "い。".into()]);
+        assert_eq!(lines(&format!("{a16}い。"), Japanese), [format!("|13|{a16}"), "い。".into()]);
         // "「" may not end a line.
-        assert_eq!(lines(&format!("{a16}「い"), 932), [format!("|13|{a16}"), "「い".into()]);
+        assert_eq!(lines(&format!("{a16}「い"), Japanese), [format!("|13|{a16}"), "「い".into()]);
         // Latin words break anywhere, without a hyphen.
-        let l = lines(&"x".repeat(50), 932);
+        let l = lines(&"x".repeat(50), Japanese);
         assert_eq!(l.len(), 2);
         assert_eq!(l[0], format!("|13|{}", "x".repeat(37)));
     }
@@ -309,10 +311,10 @@ mod tests {
     fn spaces_newlines_and_markers() {
         // Spaces become one ideographic space (Korean keeps them); a single
         // newline is nothing; extra newlines are empty lines.
-        assert_eq!(lines("あ  い\nう\n\n\nえ", 932), ["|13|あ\u{3000}いう", "", "|13|え"]);
-        assert_eq!(lines("가  나", 949), ["|13|가  나"]);
+        assert_eq!(lines("あ  い\nう\n\n\nえ", Japanese), ["|13|あ\u{3000}いう", "", "|13|え"]);
+        assert_eq!(lines("가  나", Korean), ["|13|가  나"]);
         // A marker at a paragraph's start leaves the indent on a line of
         // its own; the text after it isn't indented.
-        assert_eq!(lines("~cあ", 932), ["|13|", "あ"]);
+        assert_eq!(lines("~cあ", Japanese), ["|13|", "あ"]);
     }
 }

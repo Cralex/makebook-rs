@@ -1,7 +1,8 @@
 //! Text encodings for source files.
 //!
 //! Makebook 4.92 reads text in a Windows code page and looks glyphs up by
-//! Unicode. Bytes the code page leaves undefined all map to U+0000, which
+//! Unicode. [`decode`] reads a text as Makebook does; [`decode_auto`]
+//! works out the encoding itself. Bytes the code page leaves undefined all map to U+0000, which
 //! fonts draw as a "missing character" box.
 
 /// Windows-1252 bytes 0x80–0x9F (the rest is Latin-1). `None` = undefined.
@@ -49,19 +50,68 @@ pub fn decode_source(bytes: &[u8]) -> String {
     }
 }
 
-/// Makebook's right-to-left code pages: Hebrew and Arabic.
-pub fn is_right_to_left(code_page: u16) -> bool {
-    matches!(code_page, 1255 | 1256)
+/// How [`decode_auto`] read a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detected {
+    /// UTF-8 or UTF-16: marked by a byte-order mark, or valid UTF-8.
+    Unicode(&'static str),
+    /// Guessed to be in this Windows code page, one Makebook offers, and
+    /// read with Makebook's table for it.
+    CodePage(u16),
+    /// Guessed to be in another legacy encoding (such as EUC-JP or KOI8-R),
+    /// which Makebook can't read.
+    Other(&'static str),
 }
 
-/// Makebook's default paragraph indent (the x of a paragraph's first line)
-/// when it opens a text: two full-width characters for Chinese (code pages
-/// 936 and 950), from the font's height; otherwise 13.
-pub fn default_indent(code_page: u16, font_height: u8) -> u8 {
-    match code_page {
-        // The dialog's value is 2 × height + 2; Makebook writes it plus 1.
-        936 | 950 => font_height.saturating_mul(2).saturating_add(3),
-        _ => 13,
+impl std::fmt::Display for Detected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Detected::Unicode(name) | Detected::Other(name) => f.write_str(name),
+            Detected::CodePage(cp) => write!(f, "code page {cp}"),
+        }
+    }
+}
+
+/// The Windows code pages Makebook offers, by encoding_rs encoding.
+const CODE_PAGES: [(u16, &encoding_rs::Encoding); 14] = [
+    (874, encoding_rs::WINDOWS_874),
+    (932, encoding_rs::SHIFT_JIS),
+    (936, encoding_rs::GBK),
+    (949, encoding_rs::EUC_KR),
+    (950, encoding_rs::BIG5),
+    (1250, encoding_rs::WINDOWS_1250),
+    (1251, encoding_rs::WINDOWS_1251),
+    (1252, encoding_rs::WINDOWS_1252),
+    (1253, encoding_rs::WINDOWS_1253),
+    (1254, encoding_rs::WINDOWS_1254),
+    (1255, encoding_rs::WINDOWS_1255),
+    (1256, encoding_rs::WINDOWS_1256),
+    (1257, encoding_rs::WINDOWS_1257),
+    (1258, encoding_rs::WINDOWS_1258),
+];
+
+/// Read a text in whatever encoding it is in: UTF-8 or UTF-16 with a
+/// byte-order mark, then UTF-8, then a guess among legacy encodings from
+/// the text's bytes (by `chardetng`, Firefox's detector). The guess can be
+/// wrong for short texts; [`decode`] reads a text in a given code page.
+pub fn decode_auto(bytes: &[u8]) -> (String, Detected) {
+    if let Some((encoding, bom)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (text, _) = encoding.decode_without_bom_handling(&bytes[bom..]);
+        return (text.into_owned(), Detected::Unicode(encoding.name()));
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (text.to_owned(), Detected::Unicode("UTF-8"));
+    }
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    detector.feed(bytes, true);
+    let encoding = detector.guess(None, chardetng::Utf8Detection::Deny);
+    let code_page = CODE_PAGES.iter().find(|&&(_, e)| e == encoding).map(|&(cp, _)| cp);
+    match code_page.and_then(|cp| Some((decode(bytes, cp)?, cp))) {
+        Some((text, cp)) => (text, Detected::CodePage(cp)),
+        None => {
+            let (text, _) = encoding.decode_without_bom_handling(bytes);
+            (text.into_owned(), Detected::Other(encoding.name()))
+        }
     }
 }
 
@@ -73,22 +123,7 @@ pub fn decode(bytes: &[u8], code_page: u16) -> Option<String> {
     if code_page == 1252 {
         return Some(decode_cp1252(bytes));
     }
-    let encoding = match code_page {
-        874 => encoding_rs::WINDOWS_874,
-        932 => encoding_rs::SHIFT_JIS,
-        936 => encoding_rs::GBK,
-        949 => encoding_rs::EUC_KR,
-        950 => encoding_rs::BIG5,
-        1250 => encoding_rs::WINDOWS_1250,
-        1251 => encoding_rs::WINDOWS_1251,
-        1253 => encoding_rs::WINDOWS_1253,
-        1254 => encoding_rs::WINDOWS_1254,
-        1255 => encoding_rs::WINDOWS_1255,
-        1256 => encoding_rs::WINDOWS_1256,
-        1257 => encoding_rs::WINDOWS_1257,
-        1258 => encoding_rs::WINDOWS_1258,
-        _ => return None,
-    };
+    let &(_, encoding) = CODE_PAGES.iter().find(|&&(cp, _)| cp == code_page)?;
     if matches!(code_page, 932 | 936 | 949 | 950) {
         return Some(decode_double_byte(bytes, code_page, encoding));
     }
@@ -195,7 +230,10 @@ fn decode_double_byte(bytes: &[u8], code_page: u16, encoding: &'static encoding_
     while i < bytes.len() {
         let b = bytes[i];
         if b < 0x80 {
-            out.push(pair(&bytes[i..=i]));
+            // ASCII is itself, but for cp950's control bytes (see
+            // DOUBLE_BYTE_EXCEPTIONS).
+            let control = matches!(b, 0x01..=0x09 | 0x0B | 0x0C | 0x0E..=0x1F);
+            out.push(if code_page == 950 && control { '\0' } else { char::from(b) });
             i += 1;
             continue;
         }
@@ -222,5 +260,25 @@ mod tests {
         assert_eq!(decode_source("caf\u{e9}".as_bytes()), "caf\u{e9}");
         assert_eq!(decode_source(b"caf\xE9"), "caf\u{e9}");
         assert_eq!(decode_source(b"\xEF\xBB\xBFhi"), "hi");
+    }
+
+    #[test]
+    fn decode_auto_reads_unicode_and_guesses_the_rest() {
+        assert_eq!(decode_auto("caf\u{e9}".as_bytes()), ("caf\u{e9}".into(), Detected::Unicode("UTF-8")));
+        assert_eq!(decode_auto(b"\xFF\xFEh\0i\0"), ("hi".into(), Detected::Unicode("UTF-16LE")));
+        assert_eq!(decode_auto(b"\xEF\xBB\xBFhi"), ("hi".into(), Detected::Unicode("UTF-8")));
+        let samples = [
+            (932, "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。"),
+            (936, "这是第一段。我们今天去公园散步，天气很好。"),
+            (949, "첫 번째 단락입니다. 오늘은 날씨가 좋습니다."),
+            (1251, "Он сказал, что придёт завтра утром, если погода будет хорошей."),
+            (1255, "פסקה ראשונה. היום מזג האוויר יפה ואנחנו הולכים לטייל."),
+            (1256, "الفصل الأول. الطقس جميل اليوم ونحن نذهب في نزهة."),
+        ];
+        for (cp, text) in samples {
+            let &(_, encoding) = CODE_PAGES.iter().find(|&&(c, _)| c == cp).unwrap();
+            let (bytes, _, _) = encoding.encode(text);
+            assert_eq!(decode_auto(&bytes), (text.into(), Detected::CodePage(cp)), "code page {cp}");
+        }
     }
 }
