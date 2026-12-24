@@ -97,6 +97,23 @@ pub struct Options {
     /// books in tests.
     #[doc(hidden)]
     pub keep_unreadable_blocks: bool,
+    /// Pictures shown in turn when the book starts, before its cover, each
+    /// at most 240×160. This project's reader only.
+    pub splashes: Vec<Splash>,
+}
+
+/// A splash screen.
+#[derive(Clone, Debug)]
+pub struct Splash {
+    pub image: crate::image::Image,
+    /// How long to show it, in frames (60 a second); 0 waits for a button.
+    pub frames: u16,
+}
+
+/// Whether a template is this project's reader rather than Makebook's.
+pub fn is_our_reader(template: &[u8]) -> bool {
+    use makebook_reader_core::book::{MARKER, MARKER_AT, TEMPLATE_END};
+    template.len() == TEMPLATE_END && template[MARKER_AT..MARKER_AT + MARKER.len()] == *MARKER
 }
 
 impl Default for Options {
@@ -118,6 +135,7 @@ impl Default for Options {
             volume_table_tail: Vec::new(),
             heading_table_tail: Vec::new(),
             keep_unreadable_blocks: false,
+            splashes: Vec::new(),
         }
     }
 }
@@ -367,7 +385,7 @@ fn load_picture(path: &std::path::Path) -> Result<Picture, Error> {
         record.extend_from_slice(&data);
         Ok(Picture { width, height, record })
     } else if data.starts_with(b"BM") {
-        let (width, height, rgb) = decode_bmp(&data)
+        let (width, height, rgb) = crate::image::decode_bmp(&data)
             .ok_or_else(|| Error::Unsupported(format!("BMP format of {}", path.display())))?;
         if width > 255 || height > 255 {
             return Err(Error::Format(format!("picture {} is larger than 255×255", path.display())));
@@ -382,53 +400,6 @@ fn load_picture(path: &std::path::Path) -> Result<Picture, Error> {
     } else {
         Err(Error::Unsupported(format!("picture format of {} (JPEG and BMP only)", path.display())))
     }
-}
-
-/// Width, height and RGB pixels, top row first.
-type Bitmap = (u32, u32, Vec<(u8, u8, u8)>);
-
-/// Decode an uncompressed BMP (1, 4, 8 or 24 bits per pixel) to RGB
-/// pixels, top row first.
-fn decode_bmp(d: &[u8]) -> Option<Bitmap> {
-    let u16_at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let data_at = u32_at(10)? as usize;
-    let header_len = u32_at(14)? as usize;
-    let width = i32::from_le_bytes(d.get(18..22)?.try_into().ok()?);
-    let height = i32::from_le_bytes(d.get(22..26)?.try_into().ok()?);
-    let bpp = u16_at(28)?;
-    if u32_at(30)? != 0 || width <= 0 || height == 0 {
-        return None; // compressed or invalid
-    }
-    let (w, h) = (width as usize, height.unsigned_abs() as usize);
-    let palette: Vec<(u8, u8, u8)> = if bpp <= 8 {
-        let n = match u32_at(46)? { 0 => 1usize << bpp, n => n as usize };
-        (0..n)
-            .map(|i| {
-                let o = 14 + header_len + 4 * i;
-                Some((*d.get(o + 2)?, *d.get(o + 1)?, *d.get(o)?))
-            })
-            .collect::<Option<_>>()?
-    } else {
-        Vec::new()
-    };
-    let row_len = (w * usize::from(bpp)).div_ceil(32) * 4;
-    let mut out = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let src_row = if height > 0 { h - 1 - y } else { y };
-        let row = d.get(data_at + src_row * row_len..data_at + (src_row + 1) * row_len)?;
-        for x in 0..w {
-            let px = match bpp {
-                24 => (row[3 * x + 2], row[3 * x + 1], row[3 * x]),
-                8 => *palette.get(usize::from(row[x]))?,
-                4 => *palette.get(usize::from(row[x / 2] >> (4 * (1 - x % 2)) & 0xF))?,
-                1 => *palette.get(usize::from(row[x / 8] >> (7 - x % 8) & 1))?,
-                _ => return None,
-            };
-            out.push(px);
-        }
-    }
-    Some((w as u32, h as u32, out))
 }
 
 fn jpeg_size(d: &[u8]) -> Option<(u32, u32)> {
@@ -1252,13 +1223,42 @@ pub(crate) fn lay_out<'a>(
 
 /// Build a book ROM from source text.
 pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Result<Built, Error> {
-    if template.len() != TEMPLATE_LEN {
+    let ours = is_our_reader(template);
+    if !ours && template.len() != TEMPLATE_LEN {
         return Err(Error::Unsupported(format!(
-            "template is {} bytes; only the Makebook 4.92b book.gba ({TEMPLATE_LEN} bytes) is supported",
+            "template is {} bytes; only the Makebook 4.92b book.gba ({TEMPLATE_LEN} bytes) and this project's reader are supported",
             template.len()
         )));
     }
+    if !ours && !opts.splashes.is_empty() {
+        return Err(Error::Unsupported("splash screens need this project's reader, not Makebook's template".into()));
+    }
+    for s in &opts.splashes {
+        if s.image.width > 240 || s.image.height > 160 {
+            return Err(Error::Format(format!(
+                "a splash screen is {}×{}; the screen is 240×160",
+                s.image.width, s.image.height
+            )));
+        }
+    }
     let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing, &opts.typesetting)?;
+    if ours {
+        // This project's reader doesn't decode JPEG: store the pixels.
+        for (_, p) in &mut layout.pictures {
+            if p.record.first() == Some(&2) {
+                let image = crate::image::Image::decode(&p.record[3..])?;
+                let mut record = vec![1, image.width as u8, image.height as u8];
+                for px in image.bgr555() {
+                    record.extend(px.to_le_bytes());
+                }
+                p.record = record;
+            }
+        }
+        if !layout.songs.is_empty() {
+            layout.warnings.push("this project's reader doesn't play music yet; the songs are left out".into());
+            layout.songs.clear();
+        }
+    }
     let lines = layout.lines.clone();
     // The title and author are encoded like text (`80 nn` for characters
     // outside ASCII), numbering any new glyphs after the text's.
@@ -1435,6 +1435,23 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
         record(&mut rom, Some(r));
     }
     record(&mut rom, None);
+    align4(&mut rom, 0);
+
+    if !opts.splashes.is_empty() {
+        let table = rom.len();
+        put(&mut rom, 0x50, ROM_BASE + table as u32);
+        put(&mut rom, 0x54, opts.splashes.len() as u32);
+        rom.resize(table + 4 * opts.splashes.len(), 0);
+        for (i, s) in opts.splashes.iter().enumerate() {
+            let at = ROM_BASE + rom.len() as u32;
+            rom[table + 4 * i..table + 4 * i + 4].copy_from_slice(&at.to_le_bytes());
+            for v in [s.image.width as u16, s.image.height as u16, s.frames, 1] {
+                rom.extend(v.to_le_bytes());
+            }
+            let pixels: Vec<u8> = s.image.bgr555().iter().flat_map(|p| p.to_le_bytes()).collect();
+            rom.extend(super::lz77::compress(&pixels));
+        }
+    }
 
     // Configuration.
     // Line height: Makebook adds font header byte 10 (0 in every known font).

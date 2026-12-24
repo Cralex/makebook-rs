@@ -27,6 +27,20 @@ enum BookCommand {
     Build(Box<BuildArgs>),
     /// Print the lines of a GB or GBA book, with engine codes shown as {xx}
     Text { file: PathBuf },
+    /// Show what this project's GBA reader draws for a book, after pressing
+    /// some buttons, as a PNG
+    Preview {
+        book: PathBuf,
+        output: PathBuf,
+        /// Buttons to press in turn, separated by commas: a, b, select,
+        /// start, right, left, up, down, r, l, each optionally `*n` to
+        /// press it n times (for example `a,down*3,r`)
+        #[arg(long, default_value = "")]
+        keys: String,
+        /// Pixels per GBA pixel
+        #[arg(long, default_value_t = 2)]
+        scale: u32,
+    },
 }
 
 #[derive(clap::Args)]
@@ -50,9 +64,18 @@ struct BuildArgs {
     /// Output ROM [default: the input with the extension .gb or .gba]
     #[arg(short, long)]
     output: Option<PathBuf>,
-    /// Reader engine template (book.gb or book.gba from Makebook 4.92b)
+    /// Reader engine template: book.gb or book.gba from Makebook 4.92b
+    /// [default: this project's GBA reader]
     #[arg(long)]
-    template: PathBuf,
+    template: Option<PathBuf>,
+    /// A picture (PNG, BMP or JPEG, at most 240×160) to show when the book
+    /// starts; give it more than once for several, shown in turn. Needs
+    /// this project's reader
+    #[arg(long)]
+    splash: Vec<PathBuf>,
+    /// Seconds to show each --splash picture; 0 waits for a button
+    #[arg(long, default_value_t = 0.0)]
+    splash_seconds: f32,
     /// Font (.gbf)
     #[arg(long)]
     font: PathBuf,
@@ -193,6 +216,60 @@ fn decode(raw: &[u8], code_page: u16) -> Result<String> {
 
 /// A Game Boy ROM, by the Nintendo logo at 0x104 (a GBA ROM has its own
 /// logo at 0x04).
+/// Run the reader's core over `book` with `keys` pressed, and write the
+/// screen as a PNG.
+fn preview(book: &[u8], output: &std::path::Path, keys: &str, scale: u32) -> Result<()> {
+    use makebook_reader_core::ui::{key, Reader, SCREEN_H, SCREEN_W};
+    let mut text = Box::new(makebook_reader_core::text::Text::new());
+    let mut reader = Reader::new(makebook_reader_core::Book::new(book), &mut text);
+    let mut px = vec![0u16; (SCREEN_W * SCREEN_H) as usize];
+    let mut frame = makebook_reader_core::draw::Frame { px: &mut px, stride: SCREEN_W as usize, width: SCREEN_W, height: SCREEN_H };
+    reader.draw(&mut frame);
+    let mut press = |bits: u16, frame: &mut makebook_reader_core::draw::Frame| {
+        for k in [bits, 0] {
+            if reader.tick(k, k) {
+                reader.draw(frame);
+            }
+        }
+    };
+    for token in keys.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let (name, times) = match token.split_once('*') {
+            Some((n, t)) => (n, t.parse::<u32>().with_context(|| format!("bad count in {token:?}"))?),
+            None => (token, 1),
+        };
+        let bits = match name.to_ascii_lowercase().as_str() {
+            "a" => key::A,
+            "b" => key::B,
+            "select" => key::SELECT,
+            "start" => key::START,
+            "right" => key::RIGHT,
+            "left" => key::LEFT,
+            "up" => key::UP,
+            "down" => key::DOWN,
+            "r" => key::R,
+            "l" => key::L,
+            _ => anyhow::bail!("unknown button {name:?}"),
+        };
+        for _ in 0..times {
+            press(bits, &mut frame);
+        }
+    }
+    let (w, h) = (SCREEN_W as u32 * scale, SCREEN_H as u32 * scale);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let c = px[(y / scale * SCREEN_W as u32 + x / scale) as usize];
+            let ch = |v: u16| ((v & 31) * 255 / 31) as u8;
+            rgb.extend([ch(c), ch(c >> 5), ch(c >> 10)]);
+        }
+    }
+    let file = std::fs::File::create(output).with_context(|| format!("writing {}", output.display()))?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Rgb);
+    enc.write_header()?.write_image_data(&rgb)?;
+    Ok(())
+}
+
 fn is_gb(rom: &[u8]) -> bool {
     rom.get(0x104..0x108) == Some(&[0xCE, 0xED, 0x66, 0x66])
 }
@@ -230,8 +307,16 @@ fn main() -> Result<()> {
             let f = load(&input)?;
             std::fs::write(&output, f.to_bytes()?).with_context(|| format!("writing {}", output.display()))?;
         }
+        Command::Book(BookCommand::Preview { book, output, keys, scale }) => {
+            let rom = std::fs::read(&book).with_context(|| format!("reading {}", book.display()))?;
+            anyhow::ensure!(!is_gb(&rom), "previews are of GBA books");
+            preview(&rom, &output, &keys, scale.clamp(1, 8))?;
+        }
         Command::Book(BookCommand::Build(a)) => {
-            let template = std::fs::read(&a.template).with_context(|| format!("reading {}", a.template.display()))?;
+            let template = match &a.template {
+                Some(t) => std::fs::read(t).with_context(|| format!("reading {}", t.display()))?,
+                None => makebook::gba::READER.to_vec(),
+            };
             let font = load(&a.font)?;
             let raw = std::fs::read(&a.input).with_context(|| format!("reading {}", a.input.display()))?;
             let (source, writing) = match a.code_page {
@@ -265,6 +350,7 @@ fn main() -> Result<()> {
                 (title.clone(), a.author.clone())
             };
             if gb {
+                anyhow::ensure!(a.splash.is_empty(), "--splash is for this project's GBA reader");
                 let cart_title = a.cart_title.unwrap_or_else(|| {
                     let t: String = title.chars().take(13).collect();
                     format!("BR{t:<13}")
@@ -311,7 +397,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(cart_title.is_ascii() && cart_title.len() <= 18, "the cartridge title must be at most 18 ASCII characters");
             let instruments = match &a.instruments {
                 Some(p) => Some(std::fs::read(p).with_context(|| format!("reading {}", p.display()))?),
-                None => a.template.parent().and_then(|d| std::fs::read(d.join("midiinst.dat")).ok()),
+                None => a.template.as_ref().and_then(|t| t.parent()).and_then(|d| std::fs::read(d.join("midiinst.dat")).ok()),
             };
             anyhow::ensure!(a.cart_type.is_none() && a.ram_size.is_none(), "--cart-type and --ram-size are for GB books");
             let opts = makebook::gba::build::Options {
@@ -328,6 +414,16 @@ fn main() -> Result<()> {
                 compress_text: !a.no_compress,
                 base_dir: a.input.parent().map(PathBuf::from).unwrap_or_default(),
                 instruments,
+                splashes: a
+                    .splash
+                    .iter()
+                    .map(|p| {
+                        Ok(makebook::gba::build::Splash {
+                            image: makebook::image::Image::open(p)?,
+                            frames: (a.splash_seconds * 60.0).round().clamp(0.0, 65535.0) as u16,
+                        })
+                    })
+                    .collect::<Result<_>>()?,
                 ..Default::default()
             };
             let built = makebook::gba::build::build(&template, &font, &source, &opts)?;

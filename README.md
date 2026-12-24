@@ -6,7 +6,8 @@ compatibility with Makebook 4.92b's files and features, and a codebase that
 can go further.
 
 This is an independent project. It does not contain or redistribute any part
-of the original Makebook (program, reader engines, fonts or tables).
+of the original Makebook (program, reader engines, fonts or tables). It has
+a GBA reader engine of its own, freely licensed like the rest.
 
 ## Status
 
@@ -22,6 +23,10 @@ Early work. What works today:
   difference: Makebook sometimes writes a compressed block the reader
   can't decode, which shows as garbled text. We store such a block
   uncompressed instead.
+- A GBA reader of its own (early; see [docs/reader.md](docs/reader.md)):
+  books are built on it unless `--template` gives Makebook's. It reads
+  text, links, chapters, volumes and pictures, and shows splash screens of
+  your own (`--splash`), which Makebook can't. No music or bookmarks yet.
 - Songs: MIDI files converted as Makebook converts them, for play links
   (`~p`) and splash, cover and background music (`~ms`, `~mc`, `~mt`).
   Books with songs also need `midiinst.dat` from your copy of Makebook.
@@ -66,8 +71,8 @@ Planned:
 
 1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-2. New, freely licensed GB and GBA reader engines, so no original files are
-   needed.
+2. Finish the GBA reader (music, bookmarks, settings), then a GB reader and
+   fonts of our own, so no original files are needed.
 3. An option to convert songs without Makebook's MIDI bugs (tempo changes
    misread, System Exclusive skipped from the wrong place and its data bytes
    read as delays, 32-bit overflow on
@@ -80,6 +85,12 @@ Planned:
 ## Usage
 
 ```sh
+# On this project's reader, with two splash screens shown for 3 seconds each:
+cargo run --release -- book build mybook.txt --font Font_12.gbf \
+    --title "My Book" --author "by Me" --splash logo.png --splash cover.png --splash-seconds 3
+# What the reader shows after pressing A twice and Down three times:
+cargo run --release -- book preview mybook.gba page.png --keys "a,a,down*3"
+# On Makebook's reader engines:
 cargo run --release -- book build mybook.txt --template book.gba --font Font_12.gbf \
     --title "My Book" --author "by Me"
 cargo run --release -- book build mybook.txt --template book.gb --font Font_16.gbf \

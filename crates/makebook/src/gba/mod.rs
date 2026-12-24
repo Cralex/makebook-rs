@@ -4,8 +4,13 @@
 
 pub mod build;
 pub mod compress;
+pub mod lz77;
 
 use crate::Error;
+
+/// This project's reader, the template GBA books are built on unless
+/// Makebook's is given. Built by `crates/reader-gba/build-rom.sh`.
+pub const READER: &[u8] = include_bytes!("reader.gba");
 
 /// GBA cartridge ROM address of file offset 0.
 pub const ROM_BASE: u32 = 0x0800_0000;

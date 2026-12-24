@@ -9,6 +9,7 @@ pub mod codepage;
 pub mod font;
 pub mod gb;
 pub mod gba;
+pub mod image;
 pub mod midi;
 pub mod style;
 pub mod writing;

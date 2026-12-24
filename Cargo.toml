@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/makebook", "crates/makebook-cli"]
+members = ["crates/makebook", "crates/makebook-cli", "crates/reader-core"]
+exclude = ["crates/reader-gba"]
 
 [workspace.package]
 version = "0.1.0"

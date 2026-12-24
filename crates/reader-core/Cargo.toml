@@ -1,0 +1,13 @@
+[package]
+name = "makebook-reader-core"
+description = "The parts of the makebook GBA reader that don't touch the hardware: book data, text decompression and drawing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+makebook = { path = "../makebook" }
