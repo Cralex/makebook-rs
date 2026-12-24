@@ -22,8 +22,10 @@ chapters (`~c`) or volumes (`~v`). The book shows its splash screens, then
 its cover (title and author): any button moves on.
 
 **Bookmarks** (Start) lists up to 20 places in the book, in order, each
-with the start of its line and how far through the book it is. The first
-row adds one where you are. A goes to a bookmark (B in the text then comes
+with the start of its line and how far through the book it is. If the
+book marks an index (`~i`, such as a table of contents), the first row
+goes to it, as in Makebook's reader. The next row adds a bookmark where
+you are. A goes to a bookmark (B in the text then comes
 back), Select deletes it, and B or Start closes the list.
 
 **Settings** (Select): colour scheme (ink, white on black, sepia, night),
@@ -65,6 +67,10 @@ the title and author pointers, +0x40 lines per lookup entry (16).
 It reads the book data as described in [formats.md](formats.md), with
 these additions:
 
+- **Index.** +0x98 is the line marked `~i` + 1, or 0 if none. (Where
+  Makebook keeps it isn't known; its template doesn't use +0x98, and its
+  books rebuild byte for byte without it, so Makebook's books don't get
+  the field.)
 - **Splash screens.** +0x50 points to a table of +0x54 ROM pointers, one
   per splash screen, shown in order. Each record is u16 width, u16 height,
   u16 frames to show (0: until a button is pressed), u16 flags (bit 0: the
@@ -82,6 +88,5 @@ these additions:
 ## Not yet
 
 - Music: songs are left out of books built on this reader, with a warning.
-- The index (`~i`).
 - The GB reader.
 - Fonts of its own: books still need a font, such as one from Makebook.

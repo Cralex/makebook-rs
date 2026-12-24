@@ -444,7 +444,10 @@ padded with zeros to a power of two.
 - Non-ASCII characters are numbered (`80 nn`) in order of first appearance
   in the book.
 
-Not decoded yet: where (if anywhere) `~i` is recorded.
+Not decoded yet: where (if anywhere) `~i` is recorded. No field changes
+with it, and books with `~i` rebuild byte for byte without it. (This
+project's reader takes it from +0x98, which only our builder writes, and
+only on our template.)
 
 ### Songs
 

@@ -134,6 +134,14 @@ impl Bookmark {
     }
 }
 
+/// A row of the bookmarks list.
+#[derive(Clone, Copy)]
+enum MarkRow {
+    Index(u32),
+    Add,
+    Mark(usize),
+}
+
 /// The settings screen's rows.
 const SETTINGS: [&[u8]; 4] = [b"Colours", b"Info bars", b"Scroll by", b"Opening screens"];
 
@@ -456,26 +464,50 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Rows of the bookmarks list before the bookmarks: "Go to the index"
+    /// if the book has one, then "Add a bookmark here".
+    fn first_mark(&self) -> usize {
+        1 + usize::from(self.book.index_line().is_some())
+    }
+
+    /// What a row of the bookmarks list is.
+    fn mark_row(&self, row: usize) -> MarkRow {
+        let first = self.first_mark();
+        match self.book.index_line() {
+            Some(line) if row == 0 => MarkRow::Index(line),
+            _ if row + 1 == first => MarkRow::Add,
+            _ => MarkRow::Mark(row - first),
+        }
+    }
+
     fn bookmarks_keys(&mut self, act: u16) {
         if act & (key::B | key::START) != 0 {
             self.close();
             return;
         }
-        self.choose(act, 1 + self.bookmark_count);
+        self.choose(act, self.first_mark() + self.bookmark_count);
+        let row = self.mark_row(self.sel);
         if act & key::A != 0 {
-            if self.sel == 0 {
-                self.add_bookmark();
-            } else if let Some(b) = self.bookmarks[..self.bookmark_count].get(self.sel - 1) {
-                let line = b.line;
+            let to = match row {
+                MarkRow::Index(line) => Some(line),
+                MarkRow::Add => {
+                    self.add_bookmark();
+                    None
+                }
+                MarkRow::Mark(i) => self.bookmarks[..self.bookmark_count].get(i).map(|b| b.line),
+            };
+            if let Some(line) = to {
                 self.close();
                 self.jump(line);
             }
         }
-        if act & key::SELECT != 0 && self.sel > 0 && self.sel <= self.bookmark_count {
-            let i = self.sel - 1;
+        if let (true, MarkRow::Mark(i)) = (act & key::SELECT != 0, row) {
+            if i >= self.bookmark_count {
+                return;
+            }
             self.bookmarks.copy_within(i + 1..self.bookmark_count, i);
             self.bookmark_count -= 1;
-            self.sel = self.sel.min(self.bookmark_count);
+            self.sel = self.sel.min(self.first_mark() + self.bookmark_count - 1);
             self.note = Some(b"Deleted");
         }
     }
@@ -483,7 +515,7 @@ impl<'a> Reader<'a> {
     fn add_bookmark(&mut self) {
         let (top, n) = (self.top, self.bookmark_count);
         if let Some(i) = self.bookmarks[..n].iter().position(|b| b.line == top) {
-            self.sel = i + 1;
+            self.sel = self.first_mark() + i;
             self.note = Some(b"Already marked");
             return;
         }
@@ -497,7 +529,7 @@ impl<'a> Reader<'a> {
         self.bookmarks.copy_within(at..n, at + 1);
         self.bookmarks[at] = mark;
         self.bookmark_count += 1;
-        self.sel = at + 1;
+        self.sel = self.first_mark() + at;
         self.note = Some(b"Added");
     }
 
@@ -753,29 +785,34 @@ impl Reader<'_> {
         f.fill(0, y0, SCREEN_W, SCREEN_H - 2 * bh, s.paper);
         for i in 0..rows {
             let row = self.sel_top + i;
-            if row > self.bookmark_count {
+            if row >= self.first_mark() + self.bookmark_count {
                 break;
             }
+            let kind = self.mark_row(row);
             let y = y0 + i as i32 * lh;
             let sc = if row == self.sel { highlight(&s) } else { s };
             f.fill(0, y, SCREEN_W, lh, sc.paper);
-            let line = if row == 0 { self.top } else { self.bookmarks[row - 1].line };
+            let line = match kind {
+                MarkRow::Index(line) => line,
+                MarkRow::Add => self.top,
+                MarkRow::Mark(m) => self.bookmarks[m].line,
+            };
             let percent = number(&mut buf, self.percent(line), b"%");
             let pw = draw::width(&book, percent);
             draw::draw_text(&book, percent, f, SCREEN_W - pw - 3, y, sc.text);
             let mut clip = Frame { px: &mut *f.px, stride: f.stride, width: SCREEN_W - pw - 12, height: SCREEN_H - bh };
-            if row == 0 {
-                draw::draw_text(&book, b"Add a bookmark here", &mut clip, 3, y, sc.text);
-            } else if self.bookmarks[row - 1].len == 0 {
-                draw::draw_text(&book, b"(picture)", &mut clip, 3, y, sc.text);
-            } else {
-                draw::draw_line(&book, self.bookmarks[row - 1].snippet(), &mut clip, 3, y, 0, lh, &sc, &mut []);
+            match kind {
+                MarkRow::Index(_) => draw::draw_text(&book, b"Go to the index", &mut clip, 3, y, sc.text),
+                MarkRow::Add => draw::draw_text(&book, b"Add a bookmark here", &mut clip, 3, y, sc.text),
+                MarkRow::Mark(m) if self.bookmarks[m].len == 0 => draw::draw_text(&book, b"(picture)", &mut clip, 3, y, sc.text),
+                MarkRow::Mark(m) => draw::draw_line(&book, self.bookmarks[m].snippet(), &mut clip, 3, y, 0, lh, &sc, &mut []),
             }
         }
-        let hint: &[u8] = match self.note {
-            Some(n) => n,
-            None if self.sel == 0 => b"A: add   B: back",
-            None => b"A: go   Select: delete   B: back",
+        let hint: &[u8] = match (self.note, self.mark_row(self.sel)) {
+            (Some(n), _) => n,
+            (None, MarkRow::Index(_)) => b"A: go   B: back",
+            (None, MarkRow::Add) => b"A: add   B: back",
+            (None, MarkRow::Mark(_)) => b"A: go   Select: delete   B: back",
         };
         self.draw_bar(f, SCREEN_H - bh, hint, b"", &s);
     }

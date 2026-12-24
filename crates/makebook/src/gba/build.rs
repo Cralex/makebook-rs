@@ -1437,6 +1437,11 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     record(&mut rom, None);
     align4(&mut rom, 0);
 
+    if ours {
+        // The `~i` line + 1 (0: none), for this project's reader. Where
+        // Makebook keeps it isn't known; its template leaves +0x98 unused.
+        put(&mut rom, 0x98, layout.index_line.map_or(0, |l| l + 1));
+    }
     if !opts.splashes.is_empty() {
         let table = rom.len();
         put(&mut rom, 0x50, ROM_BASE + table as u32);

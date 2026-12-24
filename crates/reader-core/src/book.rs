@@ -24,6 +24,8 @@ pub mod field {
     pub const PICTURES: usize = 0x5C;
     pub const PICTURE_COUNT: usize = 0x60;
     pub const LINKS: usize = 0x64;
+    /// This project's reader: the `~i` line + 1, or 0.
+    pub const INDEX: usize = 0x98;
 }
 
 /// Where this project's reader keeps [`MARKER`], after the title and author
@@ -232,6 +234,13 @@ impl<'a> Book<'a> {
             _ => Pixels::Jpeg,
         };
         Some(Picture { width, height, pixels })
+    }
+
+    /// The line marked `~i` (the book's index), in books built on this
+    /// project's reader.
+    pub fn index_line(&self) -> Option<u32> {
+        let v = if self.is_ours() { self.field(field::INDEX) } else { 0 };
+        v.checked_sub(1).filter(|&l| l < self.line_count())
     }
 
     pub fn splash_count(&self) -> u32 {

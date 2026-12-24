@@ -10,12 +10,16 @@ use makebook_reader_core::Book;
 /// A book of 300 numbered lines, in a font where every character is 5
 /// pixels wide.
 fn book() -> Vec<u8> {
+    book_with(|n| format!("Line {n}\n\n"))
+}
+
+fn book_with(line: impl Fn(u32) -> String) -> Vec<u8> {
     let mut font = Font::new("test", 12);
     for g in font.glyphs.iter_mut().skip(0x20).take(0x60) {
         g.width = 5;
         g.rows[4] = 0xF000;
     }
-    let source: String = (1..=300).map(|n| format!("Line {n}\n\n")).collect();
+    let source: String = (1..=300).map(line).collect();
     let opts = Options { title: "Test".into(), ..Options::default() };
     build(makebook::gba::READER, &font, &source, &opts).unwrap().rom
 }
@@ -131,4 +135,26 @@ fn first_version_saves_still_restore() {
     let again = Run::new(&rom, &mut text, Some(&old));
     assert_eq!(top(&again.state()), top(&s));
     assert_eq!(bookmarks(&again.state()).len(), 0);
+}
+
+#[test]
+fn the_index_is_first_in_the_bookmarks() {
+    let rom = book_with(|n| if n == 100 { "~iContents\n\n".into() } else { format!("Line {n}\n\n") });
+    assert_eq!(Book::new(&rom).index_line(), Some(99));
+    let mut text = Box::new(Text::new());
+    let mut run = Run::new(&rom, &mut text, None);
+    run.keys(&[key::A, key::DOWN]);
+    let was = top(&run.state());
+    run.keys(&[key::START, key::A]);
+    assert_eq!(top(&run.state()), 99);
+    run.keys(&[key::B]);
+    assert_eq!(top(&run.state()), was);
+    // The second row adds a bookmark, which Select then deletes; Select on
+    // the rows above deletes nothing.
+    run.keys(&[key::START, key::DOWN, key::A, key::SELECT, key::SELECT, key::UP, key::SELECT, key::B]);
+    assert_eq!(bookmarks(&run.state()).len(), 0);
+    run.keys(&[key::START, key::DOWN, key::A, key::B]);
+    assert_eq!(bookmarks(&run.state()), [was]);
+    // Books without `~i` have no index row.
+    assert_eq!(Book::new(&book()).index_line(), None);
 }

@@ -72,7 +72,7 @@ Planned:
 
 1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-2. Finish the GBA reader (music, the index), then a GB reader and
+2. Finish the GBA reader (music), then a GB reader and
    fonts of our own, so no original files are needed.
 3. An option to convert songs without Makebook's MIDI bugs (tempo changes
    misread, System Exclusive skipped from the wrong place and its data bytes
