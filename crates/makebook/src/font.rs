@@ -111,6 +111,18 @@ impl Default for Font {
 }
 
 impl Font {
+    /// `text` with spaces in front to center it on a screen `width` pixels
+    /// wide, as Makebook's "Centralise Title" button does: the text is
+    /// trimmed, and (width − text width) / space width / 2 spaces go in
+    /// front (none if the text is too wide).
+    pub fn center(&self, text: &str, width: u32) -> String {
+        let text = text.trim();
+        let w = |c: char| self.glyph(c).map_or(0, |g| u32::from(g.width));
+        let (text_width, space) = (text.chars().map(w).sum::<u32>(), w(' '));
+        let n = if space == 0 || text_width >= width { 0 } else { (width - text_width) / space / 2 };
+        format!("{}{text}", " ".repeat(n as usize))
+    }
+
     /// An empty v1 font.
     pub fn new(name: &str, height: u8) -> Self {
         Font {

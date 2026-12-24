@@ -78,8 +78,9 @@ them (meanings marked ? are guesses still to confirm):
 | Field | Template | Samples | Meaning |
 |---|---|---|---|
 | +0x04 | `4876` | varies | registration (see below) |
-| +0x08 | `0c` | `0c` | line height (12 for Font_12) |
-| +0x0C | `14` | `15` | ? |
+| +0x08 | `0c` | `0c` | line height: font height + font header byte 10 |
+| +0x0C | `14` | `15` | ? (Makebook always writes 0x15) |
+| +0x10 | `00` | `00` | scroll-bar language (as GB header 0x150) |
 | +0x14 | `08010500` | same | status-bar font tiles |
 | +0x18 | `08012d00` | same | ? fixed table in template |
 | +0x20 | `0b` | `0b` | ? |
@@ -390,19 +391,26 @@ have sources edited after they were built. (The 2.3b engine, `book.asm`, is an o
 | Offset | Value |
 |---|---|
 | 0x134–0x142 | cartridge title, 15 bytes, zero-padded (see below) |
-| 0x147 | cartridge type: 0x1B (MBC5 + RAM + battery) |
+| 0x147 | cartridge type, from Makebook's list of standard codes (default 0x1B, MBC5 + RAM + battery) |
 | 0x148 | ROM size code: log2(size / 32 KB) |
-| 0x149 | RAM size: 0x01 |
+| 0x149 | RAM size, standard codes (default 0x01) |
 | 0x14D | header checksum: −(0x19 + sum of 0x134–0x14C), as usual |
 | 0x14E–0x14F | global checksum, big-endian, as usual |
-| 0x150 | 0 in every sample (a dialog option, meaning unknown) |
+| 0x150 | scroll-bar language: 0 English, 1 Finnish, 2 German, 3 French, 4 Swedish, 5 Italian, 6 Dutch, 7 Danish, 8 Norwegian, 9 Spanish, 10 Portuguese, 11 Catalan, 12 Korean, 13 Chinese, 14 Polish, 15 Russian, 16 Greek, 17 Icelandic, 18 Icons, 19 Japanese, 20 Hebrew |
 | 0x151 | font height |
-| 0x152 | line height: the font height again |
+| 0x152 | line height: font height + font header byte 10 (0 in every known font) |
 | 0x153–0x154 | first text bank (8), u16 LE |
 | 0x155–0x156 | first glyph bank, u16 LE |
 | 0x157–0x15A | `01 00 02 00` |
-| 0x15B | 3 in every sample (a dialog option, meaning unknown) |
+| 0x15B | "Splash Count", 0–9 (default 3) |
 | 0x15C–0x15F | number of text lines (not counting the title rows), u32 LE |
+
+Makebook's dialog has no other GB settings that change the book: "Round
+up ROM Size" and "Use SRAM" are always on for GB, "Fix Header" is
+unavailable, and the GB build ignores "Compress text" (GB text is always
+uncompressed). "Centralise Title" puts spaces in front of each title line:
+(screen width − the trimmed line's width) / space width / 2, rounded down.
+On GB with a font taller than 8 pixels, it leaves the second line alone.
 
 Makebook capitalizes the cartridge title with the C library's `toupper`
 on signed characters, so a byte of 0x80 or more comes out 0x80 lower (’,

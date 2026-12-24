@@ -44,6 +44,8 @@ fn chapters_volumes_and_a_picture() {
         title1: "T".into(),
         title2: "A".into(),
         base_dir: dir.clone(),
+        scroll_language: 20,
+        splash_count: 5,
         ..Default::default()
     };
     let text = "~vPart\n\nFirst para.\n\n~cOne\n\nText ~b{p.bmp} after.\n\n~cTwo\n\nEnd.\n";
@@ -78,6 +80,7 @@ fn chapters_volumes_and_a_picture() {
     // Header.
     assert_eq!(&rom[0x134..0x143], b"BRTEST\0\0\0\0\0\0\0\0\0");
     assert_eq!(rom[0x151], 12);
+    assert_eq!((rom[0x150], rom[0x152], rom[0x15B]), (20, 12, 5));
     assert_eq!(u32::from_le_bytes(rom[0x15C..0x160].try_into().unwrap()), 9);
     let header = rom[0x134..0x14D].iter().fold(0u8, |a, &b| a.wrapping_add(b));
     assert_eq!(rom[0x14D], 0u8.wrapping_sub(0x19).wrapping_sub(header));
@@ -91,4 +94,15 @@ fn chapters_volumes_and_a_picture() {
     assert_eq!(&tile(1)[..3], [16, 0xAA, 0x55]);
     assert!(tile(2)[1..].iter().all(|&b| b == 0));
     assert_eq!(rom.len().count_ones(), 1);
+}
+
+#[test]
+fn centered_title() {
+    let mut font = Font::new("test", 12);
+    for g in font.glyphs.iter_mut().take(0x80).skip(0x20) {
+        g.width = 6;
+    }
+    // (160 − 4 × 6) / 6 / 2 = 11 spaces; text too wide gets none.
+    assert_eq!(font.center("  Book ", 160), format!("{}Book", " ".repeat(11)));
+    assert_eq!(font.center(&"x".repeat(30), 160), "x".repeat(30));
 }

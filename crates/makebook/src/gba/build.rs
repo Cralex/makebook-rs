@@ -68,6 +68,9 @@ pub struct Options {
     /// Makebook's `midiinst.dat` (instrument table and samples), added to
     /// books with songs.
     pub instruments: Option<Vec<u8>>,
+    /// Language of the reader's scroll bar (field +0x10): see
+    /// [`crate::gb::SCROLL_LANGUAGES`].
+    pub scroll_language: u8,
     /// Bytes written after the volume table's −1. Makebook 4.92b reuses
     /// the table's buffer from one book to the next in a session, so its
     /// books can carry entries left over from earlier books there; the
@@ -91,6 +94,7 @@ impl Default for Options {
             pad_to_power_of_two: true,
             base_dir: PathBuf::from("."),
             instruments: None,
+            scroll_language: 0,
             volume_table_tail: Vec::new(),
             heading_table_tail: Vec::new(),
         }
@@ -1089,8 +1093,10 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     record(&mut rom, None);
 
     // Configuration.
-    put(&mut rom, 0x08, u32::from(font.height));
+    // Line height: Makebook adds font header byte 10 (0 in every known font).
+    put(&mut rom, 0x08, u32::from(font.height) + u32::from(font.reserved[0]));
     put(&mut rom, 0x0C, 0x15);
+    put(&mut rom, 0x10, u32::from(opts.scroll_language));
     put(&mut rom, 0x38, lines.len() as u32);
     // Unregistered values, as the unregistered Makebook writes them.
     put(&mut rom, 0x6C, u32::MAX);

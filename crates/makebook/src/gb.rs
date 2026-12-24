@@ -27,6 +27,14 @@ const FONT_BANK_BYTES: usize = 0x3FF0;
 /// The GB's line limits, from the screen width as on the GBA.
 pub(crate) const GB_SCREEN: Screen = Screen { width: 160, wrap: 158, cut: 159, hyphen_from: 150 };
 
+/// Scroll-bar languages by their header value, as Makebook's dialog lists
+/// them.
+pub const SCROLL_LANGUAGES: [&str; 21] = [
+    "English", "Finnish", "German", "French", "Swedish", "Italian", "Dutch", "Danish", "Norwegian", "Spanish",
+    "Portuguese", "Catalan", "Korean", "Chinese", "Polish", "Russian", "Greek", "Icelandic", "Icons", "Japanese",
+    "Hebrew",
+];
+
 /// One sector record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sector {
@@ -161,12 +169,11 @@ pub struct Options {
     /// Cartridge type and RAM size bytes (MBC5 + RAM + battery, 8 KB).
     pub cart_type: u8,
     pub ram_size: u8,
-    /// Header bytes 0x150 and 0x15B: options from Makebook's dialog whose
-    /// meaning isn't known yet (always 0 and 3 in the sample books).
-    #[doc(hidden)]
-    pub option_150: u8,
-    #[doc(hidden)]
-    pub option_15b: u8,
+    /// Language of the reader's scroll bar (header 0x150): see
+    /// [`SCROLL_LANGUAGES`].
+    pub scroll_language: u8,
+    /// Makebook's "Splash Count" (header 0x15B), 0–9.
+    pub splash_count: u8,
 }
 
 impl Default for Options {
@@ -180,8 +187,8 @@ impl Default for Options {
             base_dir: ".".into(),
             cart_type: 0x1B,
             ram_size: 0x01,
-            option_150: 0,
-            option_15b: 3,
+            scroll_language: 0,
+            splash_count: 3,
         }
     }
 }
@@ -433,13 +440,15 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     rom[0x147] = opts.cart_type;
     rom[0x148] = (rom.len() / 0x8000).trailing_zeros() as u8;
     rom[0x149] = opts.ram_size;
-    rom[0x150] = opts.option_150;
+    rom[0x150] = opts.scroll_language;
     rom[0x151] = font.height;
-    rom[0x152] = font.height;
+    // Makebook adds font header byte 10 (0 in every known font; probably
+    // extra space between lines).
+    rom[0x152] = font.height.wrapping_add(font.reserved[0]);
     rom[0x153..0x155].copy_from_slice(&(first_bank as u16).to_le_bytes());
     rom[0x155..0x157].copy_from_slice(&(font_bank as u16).to_le_bytes());
     rom[0x157..0x15B].copy_from_slice(&[1, 0, 2, 0]);
-    rom[0x15B] = opts.option_15b;
+    rom[0x15B] = opts.splash_count;
     rom[0x15C..0x160].copy_from_slice(&filler.line.to_le_bytes());
     let sum = rom[0x134..0x14D].iter().fold(0x19u8, |a, &b| a.wrapping_add(b));
     rom[0x14D] = sum.wrapping_neg();

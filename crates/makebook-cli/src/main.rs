@@ -67,6 +67,44 @@ struct BuildArgs {
     /// Don't pad a GBA ROM to a power-of-two size
     #[arg(long)]
     no_pad: bool,
+    /// Center the title and author lines with leading spaces, as
+    /// Makebook's "Centralise Title" button does
+    #[arg(long)]
+    center_title: bool,
+    /// Language of the reader's scroll bar: a name (English, French,
+    /// Hebrew, Icons, ...) or its number
+    #[arg(long, default_value = "English")]
+    scroll_language: String,
+    /// GB "Splash Count" (0-9)
+    #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(0..=9))]
+    splash_count: u8,
+    /// GB cartridge type byte (standard header code) [default: 0x1B, MBC5 +
+    /// RAM + battery]
+    #[arg(long, value_parser = parse_byte)]
+    cart_type: Option<u8>,
+    /// GB RAM size byte (standard header code) [default: 1]
+    #[arg(long, value_parser = parse_byte)]
+    ram_size: Option<u8>,
+}
+
+fn parse_byte(s: &str) -> std::result::Result<u8, String> {
+    let r = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(h) => u8::from_str_radix(h, 16),
+        None => s.parse(),
+    };
+    r.map_err(|e| e.to_string())
+}
+
+fn scroll_language(s: &str) -> Result<u8> {
+    if let Ok(n) = s.parse::<u8>() {
+        anyhow::ensure!(usize::from(n) < makebook::gb::SCROLL_LANGUAGES.len(), "no scroll-bar language {n}");
+        return Ok(n);
+    }
+    makebook::gb::SCROLL_LANGUAGES
+        .iter()
+        .position(|l| l.eq_ignore_ascii_case(s))
+        .map(|n| n as u8)
+        .with_context(|| format!("unknown scroll-bar language {s:?}; one of: {}", makebook::gb::SCROLL_LANGUAGES.join(", ")))
 }
 
 #[derive(Subcommand)]
@@ -127,16 +165,32 @@ fn main() -> Result<()> {
             let source = makebook::codepage::decode_source(&raw);
             let stem = a.input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             let title = a.title.unwrap_or(stem);
-            if is_gb(&template) {
+            let scroll_language = scroll_language(&a.scroll_language)?;
+            let gb = is_gb(&template);
+            let (title_text, author_text) = if a.center_title {
+                let width = if gb { 160 } else { 240 };
+                // Makebook leaves a GB book's second line alone when the
+                // font is taller than 8 pixels.
+                let author = if gb && font.height > 8 { a.author.clone() } else { font.center(&a.author, width) };
+                (font.center(&title, width), author)
+            } else {
+                (title.clone(), a.author.clone())
+            };
+            if gb {
                 let cart_title = a.cart_title.unwrap_or_else(|| {
                     let t: String = title.chars().take(13).collect();
                     format!("BR{t:<13}")
                 });
                 anyhow::ensure!(cart_title.chars().count() <= 15, "a GB cartridge title must be at most 15 characters");
+                let defaults = makebook::gb::Options::default();
                 let opts = makebook::gb::Options {
                     cart_title,
-                    title1: title,
-                    title2: a.author,
+                    title1: title_text,
+                    title2: author_text,
+                    scroll_language,
+                    splash_count: a.splash_count,
+                    cart_type: a.cart_type.unwrap_or(defaults.cart_type),
+                    ram_size: a.ram_size.unwrap_or(defaults.ram_size),
                     newlines_per_paragraph: usize::from(a.newlines),
                     base_dir: a.input.parent().map(PathBuf::from).unwrap_or_default(),
                     ..Default::default()
@@ -163,10 +217,12 @@ fn main() -> Result<()> {
                 Some(p) => Some(std::fs::read(p).with_context(|| format!("reading {}", p.display()))?),
                 None => a.template.parent().and_then(|d| std::fs::read(d.join("midiinst.dat")).ok()),
             };
+            anyhow::ensure!(a.cart_type.is_none() && a.ram_size.is_none(), "--cart-type and --ram-size are for GB books");
             let opts = makebook::gba::build::Options {
                 cart_title,
-                title,
-                author: a.author,
+                title: title_text,
+                author: author_text,
+                scroll_language,
                 user_name: a.user_name,
                 newlines_per_paragraph: usize::from(a.newlines),
                 pad_to_power_of_two: !a.no_pad,
