@@ -87,9 +87,12 @@ struct BuildArgs {
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Reader engine template: book.gb or book.gba from Makebook 4.92b
-    /// [default: this project's GBA reader]
+    /// [default: this project's GBA reader, or GB reader with --gb]
     #[arg(long)]
     template: Option<PathBuf>,
+    /// Make a GB book, on this project's GB reader (without --template)
+    #[arg(long)]
+    gb: bool,
     /// A picture (PNG, BMP or JPEG, at most 240×160) to show when the book
     /// starts; give it more than once for several, shown in turn. Needs
     /// this project's reader
@@ -462,8 +465,10 @@ fn main() -> Result<()> {
         Command::Book(BookCommand::Build(a)) => {
             let template = match &a.template {
                 Some(t) => std::fs::read(t).with_context(|| format!("reading {}", t.display()))?,
+                None if a.gb => makebook::gb::READER.to_vec(),
                 None => makebook::gba::READER.to_vec(),
             };
+            anyhow::ensure!(!a.gb || is_gb(&template), "--gb with a GBA template");
             let raw = std::fs::read(&a.input).with_context(|| format!("reading {}", a.input.display()))?;
             let (source, writing) = match a.code_page {
                 Some(cp) => (decode(&raw, cp)?, a.writing.unwrap_or(makebook::Writing::from_code_page(cp))),
@@ -482,7 +487,10 @@ fn main() -> Result<()> {
             let font = match &a.font {
                 Some(f) => load(f)?,
                 None => {
-                    anyhow::ensure!(!gb, "GB books need an 8-pixel font: give one with --font");
+                    anyhow::ensure!(
+                        !gb || makebook::gb::is_ours(&template),
+                        "GB books on Makebook's reader need a font of yours: give one with --font"
+                    );
                     use makebook::builtin::{ARK_PIXEL_10, UNIFONT};
                     use makebook::Writing::{Chinese, Japanese, Korean};
                     let main = if matches!(writing, Chinese | Japanese | Korean) { UNIFONT } else { ARK_PIXEL_10 };

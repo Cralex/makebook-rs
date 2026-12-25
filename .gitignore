@@ -1,5 +1,7 @@
 /target
 /crates/reader-gba/target
+/crates/reader-gb/build
+/tools/gb-shot/target
 # Original Makebook distribution: copyrighted by Pat Crowe, never commit.
 /reference/
 *.zip
@@ -11,5 +13,7 @@
 .DS_Store
 __pycache__/
 
-# The reader template built by crates/reader-gba/build-rom.sh
+# The reader templates built by crates/reader-gba/build-rom.sh and
+# crates/reader-gb/build-rom.sh
 !/crates/makebook/src/gba/reader.gba
+!/crates/makebook/src/gb/reader.gb

@@ -1,8 +1,9 @@
 //! Makebook 4.92 Game Boy (Color) books.
 //!
-//! The 4.92b reader engine (`book.gb`, 8 banks of 16 KB) is copied whole;
-//! the text follows in banks of sectors, then the glyphs. See
-//! `docs/formats.md` ("GB book ROMs").
+//! The reader engine is copied whole: Makebook 4.92b's (`book.gb`, 8 banks
+//! of 16 KB) or this project's ([`READER`], 2 banks); the text follows in
+//! banks of sectors, then the glyphs. See `docs/formats.md` ("GB book
+//! ROMs").
 
 use crate::gba::build::{lay_out, Marker, Screen};
 use crate::{Error, Font};
@@ -13,6 +14,17 @@ pub const BANK: usize = 0x4000;
 const RECORD_LEN: usize = 14;
 /// Size of the 4.92b template.
 const TEMPLATE_LEN: usize = 0x20000;
+/// This project's GB reader, the template GB books are built on unless
+/// Makebook's is given (`crates/reader-gb`).
+pub const READER: &[u8] = include_bytes!("gb/reader.gb");
+/// Where this project's GB reader is marked, and the mark.
+const MARKER_AT: usize = 0x160;
+const MARKER: &[u8; 16] = b"makebook-rs gb 1";
+
+/// Whether a GB ROM is this project's reader (or a book built on it).
+pub fn is_ours(rom: &[u8]) -> bool {
+    rom.get(MARKER_AT..MARKER_AT + MARKER.len()) == Some(MARKER)
+}
 /// Most banks Makebook writes (MBC5's 8 MB).
 const MAX_BANKS: usize = 0x200;
 /// Sector limits: bytes, lines; and where a bank stops taking lines.
@@ -62,7 +74,7 @@ fn bad(what: impl Into<String>) -> Error {
 
 impl<'a> Book<'a> {
     pub fn new(rom: &'a [u8]) -> Result<Self, Error> {
-        if rom.len() < TEMPLATE_LEN + BANK || rom.len() % BANK != 0 {
+        if rom.len() < 3 * BANK || rom.len() % BANK != 0 {
             return Err(bad("not a GB book: wrong size"));
         }
         let b = Book { rom };
@@ -352,9 +364,9 @@ fn encode_row(glyphs: &mut crate::gba::build::Glyphs, s: &str) -> Result<Vec<u8>
 
 /// Build a GB book ROM from source text.
 pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Result<Built, Error> {
-    if template.len() != TEMPLATE_LEN {
+    if template.len() != TEMPLATE_LEN && !(is_ours(template) && template.len() % BANK == 0) {
         return Err(Error::Unsupported(format!(
-            "template is {} bytes; only the Makebook 4.92b book.gb ({TEMPLATE_LEN} bytes) is supported",
+            "template is {} bytes; only the Makebook 4.92b book.gb ({TEMPLATE_LEN} bytes) or this project's GB reader is supported",
             template.len()
         )));
     }

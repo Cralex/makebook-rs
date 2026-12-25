@@ -1,0 +1,15 @@
+[package]
+name = "gb-shot"
+description = "Screenshots of a GB ROM after pressing some buttons, for checking the GB reader (uses the mizu-core emulator)"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# Not part of the main workspace, so its emulator dependency isn't built
+# with the rest.
+[workspace]
+
+[dependencies]
+mizu-core = "1.3"
+png = "0.17"

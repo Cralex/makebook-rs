@@ -125,6 +125,5 @@ these additions:
 
 ## Not yet
 
-- The GB reader.
 - Comparing the music with Makebook's reader: how its songs end, loop and
   give way to each other is this reader's own choice.
