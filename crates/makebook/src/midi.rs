@@ -5,8 +5,9 @@
 //! only the events the reader's music engine plays. A song in a book is one
 //! byte, the percussion channel, followed by that file.
 //!
-//! This is a faithful port, quirks included, so that books come out the same
-//! as Makebook's. The quirks are described in `docs/formats.md` ("Songs").
+//! [`convert`] is a faithful port, quirks included, so that books come out
+//! the same as Makebook's. The quirks are described in `docs/formats.md`
+//! ("Songs"). [`Conversion::Fixed`] converts without them.
 
 use crate::Error;
 
@@ -17,6 +18,25 @@ const HEADER_LEN: usize = 22;
 /// Controllers that are kept: portamento time, data entry, volume, their
 /// LSBs, and the registered parameter number.
 const KEPT_CONTROLLERS: [u8; 7] = [5, 6, 7, 37, 38, 100, 101];
+
+/// How to convert.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Conversion {
+    /// As Makebook does, quirks included, so books come out the same.
+    #[default]
+    Makebook,
+    /// Without Makebook's bugs: tempo events read whole, System Exclusive
+    /// skipped by its length, no 32-bit overflow, delta times written in
+    /// full, the first event on time, tracks without an end event accepted,
+    /// SMPTE time divisions, the drum channel guessed from channel messages
+    /// only, and times counted in the GBA's real frames (59.73 a second,
+    /// where Makebook counts 60).
+    Fixed,
+}
+
+/// The GBA's frame rate as a fraction: 16,777,216 Hz over 280,896 cycles.
+const GBA_CLOCK: u128 = 16_777_216;
+const FRAME_CYCLES: u128 = 280_896;
 
 /// A converted song.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +90,9 @@ struct Converter<'a> {
     channel_use: [u8; 16],
     /// Per channel and note: sounding.
     sounding: Vec<bool>,
+    fixed: bool,
+    /// For a fixed conversion of an SMPTE file: ticks a second.
+    smpte_rate: u32,
 }
 
 type Step = Result<(), Error>;
@@ -80,7 +103,7 @@ fn truncated() -> Error {
 
 impl Converter<'_> {
     fn put(&mut self, b: u8) {
-        if self.out.len() < self.capacity {
+        if self.fixed || self.out.len() < self.capacity {
             self.out.push(b);
         }
     }
@@ -118,6 +141,33 @@ impl Converter<'_> {
     /// as `81` alone; the tempo is the one in force when the event is
     /// written.
     fn delta(&mut self) {
+        if self.fixed {
+            // Frames ×256, from the ticks' length in seconds.
+            let ticks = u128::from(self.ticks);
+            let (num, den) = if self.smpte_rate != 0 {
+                (ticks, u128::from(self.smpte_rate))
+            } else {
+                (ticks * u128::from(self.tempo), u128::from(self.division) * 1_000_000)
+            };
+            let n = num * GBA_CLOCK * 256 / (den * FRAME_CYCLES);
+            let total = u128::from(self.frames) + n;
+            let d = (total >> 8) as u32;
+            self.frames = (total & 0xFF) as u32;
+            let mut groups = [0u8; 5];
+            let mut k = groups.len();
+            let mut v = d;
+            loop {
+                k -= 1;
+                groups[k] = (v & 0x7F) as u8 | if k == 4 { 0 } else { 0x80 };
+                v >>= 7;
+                if v == 0 {
+                    break;
+                }
+            }
+            self.out.extend(&groups[k..]);
+            self.ticks = 0;
+            return;
+        }
         let n = (self.tempo / 16).wrapping_mul(self.ticks).wrapping_mul(30);
         self.frames = self.frames.wrapping_add(n / self.division.wrapping_mul(122));
         let d = self.frames >> 8;
@@ -149,10 +199,19 @@ impl Converter<'_> {
 
     /// Handle the events of track `t` that are due now.
     fn process(&mut self, t: usize) -> Step {
+        if self.ended(t) {
+            return Ok(());
+        }
         let mut b = self.read(t, false)?;
         loop {
-            let status = if b & 0x80 != 0 {
-                if b != 0xFF {
+            // A fixed conversion skips a data byte with no running status
+            // (status 0 below).
+            let stray = self.fixed && b & 0x80 == 0 && self.tracks[t].kind < 8;
+            let status = if stray {
+                self.tracks[t].pos += 1;
+                0
+            } else if b & 0x80 != 0 {
+                if b != 0xFF && !(self.fixed && b >= 0xF0) {
                     self.tracks[t].kind = b >> 4;
                     self.tracks[t].channel = b & 0x0F;
                     self.channel_use[usize::from(b & 0x0F)] |= 1;
@@ -196,17 +255,25 @@ impl Converter<'_> {
                     let (l, h) = (self.read(t, true)?, self.read(t, true)?);
                     self.event(status, &[l, h]);
                 }
+                _ if status == 0 => {}
                 // Makebook picks the system message by the byte it read: a data
                 // byte under a running status of F0–FE matches none of them,
                 // so it is left to be read as the next delta time.
                 _ if b & 0x80 == 0 => {}
                 _ => match status {
+                    0xF0 | 0xF7 if self.fixed => {
+                        let len = self.varlen(t)? as usize;
+                        self.tracks[t].pos += len;
+                    }
                     0xF0 => self.sysex(t)?,
                     0xF1 | 0xF3 => self.tracks[t].pos += 1,
                     0xF2 => self.tracks[t].pos += 2,
                     0xFF => self.meta(t)?,
                     _ => {}
                 },
+            }
+            if self.ended(t) {
+                return Ok(());
             }
             if self.tracks[t].active {
                 self.tracks[t].delay = self.varlen(t)?;
@@ -218,11 +285,21 @@ impl Converter<'_> {
                 }
                 return Ok(());
             }
-            if !tr.active {
+            if !tr.active || self.ended(t) {
                 return Ok(());
             }
             b = self.read(t, false)?;
         }
+    }
+
+    /// In a fixed conversion, a track that runs out without an end event
+    /// ends there.
+    fn ended(&mut self, t: usize) -> bool {
+        let tr = &mut self.tracks[t];
+        if self.fixed && tr.active && tr.pos >= tr.len {
+            tr.active = false;
+        }
+        !tr.active
     }
 
     /// Makebook skips System Exclusive data from the start of the track,
@@ -255,6 +332,13 @@ impl Converter<'_> {
         let end = self.tracks[t].pos.wrapping_add(len as usize);
         match kind {
             0x2F => self.tracks[t].active = false,
+            0x51 if self.fixed => {
+                if len == 3 {
+                    let (a, b, c) = (self.read(t, true)?, self.read(t, true)?, self.read(t, true)?);
+                    self.tempo = u32::from(a) << 16 | u32::from(b) << 8 | u32::from(c);
+                    self.tempo = self.tempo.max(1);
+                }
+            }
             0x51 => {
                 let b = u32::from(self.read(t, false)?);
                 self.tempo = b << 16 | b << 8 | b;
@@ -278,6 +362,12 @@ fn be16(d: &[u8], at: usize) -> Option<u16> {
 
 /// Convert a standard MIDI file as Makebook does.
 pub fn convert(file: &[u8]) -> Result<Song, Error> {
+    convert_with(file, Conversion::Makebook)
+}
+
+/// Convert a standard MIDI file, as Makebook does or without its bugs.
+pub fn convert_with(file: &[u8], how: Conversion) -> Result<Song, Error> {
+    let fixed = how == Conversion::Fixed;
     let bad = |what: &str| Error::Format(format!("not a usable MIDI file: {what}"));
     if file.get(..4) != Some(b"MThd") {
         return Err(bad("no MThd header"));
@@ -292,9 +382,16 @@ pub fn convert(file: &[u8]) -> Result<Song, Error> {
         chunks = 1;
     }
     let division = u32::from(be16(file, 12).ok_or_else(|| bad("short header"))?);
+    let mut smpte_rate = 0;
     if division & 0x8000 != 0 {
-        // Makebook keeps a stale division in this case.
-        return Err(Error::Unsupported("MIDI files with SMPTE time division".into()));
+        if !fixed {
+            // Makebook keeps a stale division in this case.
+            return Err(Error::Unsupported("MIDI files with SMPTE time division (without fixes)".into()));
+        }
+        // Frames a second (as a negative byte; 29 means 29.97) times ticks
+        // a frame.
+        let fps = (-i32::from((division >> 8) as u8 as i8)).max(1) as u32;
+        smpte_rate = fps * (division & 0xFF).max(1);
     }
     if division == 0 {
         return Err(bad("division of 0"));
@@ -311,7 +408,13 @@ pub fn convert(file: &[u8]) -> Result<Song, Error> {
         last_status: 0,
         channel_use: [0; 16],
         sounding: vec![false; 16 * 256],
+        fixed,
+        smpte_rate,
     };
+    if fixed {
+        // The first tick is tick 0: the loop counts it before it is due.
+        c.ticks = u32::MAX;
+    }
     let mut p = 8usize.wrapping_add(header_len);
     for _ in 0..chunks {
         let tag = file.get(p..p + 4).ok_or_else(|| bad("missing track"))?;
@@ -353,6 +456,12 @@ pub fn convert(file: &[u8]) -> Result<Song, Error> {
     c.out[18..22].copy_from_slice(&track_len.to_be_bytes());
 
     let mut percussion = 9;
+    if fixed {
+        if c.channel_use[15] == 1 && c.channel_use[9] != 1 {
+            percussion = 15;
+        }
+        return Ok(Song { percussion, midi: c.out });
+    }
     if c.channel_use[15] == 1 {
         percussion = 15;
     }
@@ -460,6 +569,71 @@ mod tests {
         assert_eq!(convert(&smf(0, 96, &[t])).unwrap().percussion, 15);
         let t: &[u8] = &[0x00, 0xCF, 1, 0x00, 0x9F, 40, 100, 0x00, 0xFF, 0x2F, 0x00];
         assert_eq!(convert(&smf(0, 96, &[t])).unwrap().percussion, 9);
+    }
+
+    fn fixed(f: &[u8]) -> Song {
+        convert_with(f, Conversion::Fixed).unwrap()
+    }
+
+    /// Frames for `ticks` at `tempo` µs a beat and `division` ticks a
+    /// beat, in GBA frames (59.73 a second), rounded down.
+    fn gba_frames(ticks: u64, tempo: u64, division: u64) -> u64 {
+        ticks * tempo * 16_777_216 / (division * 1_000_000 * 280_896)
+    }
+
+    #[test]
+    fn fixed_reads_tempo_whole_and_times_in_gba_frames() {
+        // 1 s a beat at 1 tick a beat; the first event on time.
+        let t: &[u8] = &[0x00, 0xFF, 0x51, 0x03, 0x0F, 0x42, 0x40, 0x00, 0x90, 60, 1, 0x01, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00];
+        let s = fixed(&smf(0, 1, &[t]));
+        assert_eq!(body(&s)[..4], [0, 0x90, 60, 1]);
+        assert_eq!(body(&s)[4], gba_frames(1, 1_000_000, 1) as u8); // 59
+        // 4,600 ticks at 30 a beat don't wrap: 76.7 s, 4,580 frames, as a
+        // full two-byte delta time.
+        let t: &[u8] = &[0x00, 0x90, 60, 1, 0xA3, 0x78, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00];
+        let s = fixed(&smf(0, 30, &[t]));
+        let f = gba_frames(4_600, 500_000, 30);
+        assert_eq!(body(&s)[4..6], [0x80 | (f >> 7) as u8, (f & 0x7F) as u8]);
+        // 550 beats (16,425 frames) need three groups, the middle one zero.
+        let t: &[u8] = &[0x00, 0x90, 60, 1, 0x84, 0x26, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00];
+        let s = fixed(&smf(0, 1, &[t]));
+        let f = gba_frames(550, 500_000, 1);
+        assert!(f >= 1 << 14);
+        assert_eq!(body(&s)[4..7], [0x80 | (f >> 14) as u8, 0x80 | (f >> 7 & 0x7F) as u8, (f & 0x7F) as u8]);
+    }
+
+    #[test]
+    fn fixed_skips_sysex_by_its_length() {
+        let t: &[u8] = &[
+            0x00, 0xC0, 0x13, //
+            0x00, 0xF0, 0x05, 0x7E, 0x7F, 0x09, 0x01, 0xF7, //
+            0x00, 0x90, 0x43, 0x64, //
+            0x1E, 0x43, 0x00, // running status after the SysEx
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let s = fixed(&smf(0, 30, &[t]));
+        // Half a second is 29.86 GBA frames.
+        assert_eq!(body(&s)[..10], [0, 0xC0, 0x13, 0, 0x90, 0x43, 0x64, 29, 0x43, 0]);
+    }
+
+    #[test]
+    fn fixed_accepts_tracks_without_an_end_and_smpte_time() {
+        let t: &[u8] = &[0x00, 0x90, 60, 100, 0x60, 0x80, 60, 0];
+        let s = fixed(&smf(0, 96, &[t]));
+        assert_eq!(body(&s)[..4], [0, 0x90, 60, 100]);
+        assert!(body(&s).ends_with(&[0, 0xFF, 0x2F, 0]));
+        // 25 frames a second, 40 ticks a frame: 1,000 ticks a second.
+        let t: &[u8] = &[0x00, 0x90, 60, 100, 0x87, 0x68, 0x80, 60, 0, 0x00, 0xFF, 0x2F, 0x00];
+        let s = fixed(&smf(0, 0xE728, &[t]));
+        assert_eq!(body(&s)[4], 59, "1 s is 59 frames");
+        assert!(convert(&smf(0, 0xE728, &[t])).is_err(), "Makebook's conversion doesn't take it");
+    }
+
+    #[test]
+    fn fixed_guesses_drums_from_channel_messages() {
+        // A SysEx status (F9 has low nibble 9) doesn't count as channel 10.
+        let t: &[u8] = &[0x00, 0x9F, 40, 100, 0x00, 0xF0, 0x01, 0xF7, 0x00, 0xFF, 0x2F, 0x00];
+        assert_eq!(fixed(&smf(0, 96, &[t])).percussion, 15);
     }
 
     #[test]

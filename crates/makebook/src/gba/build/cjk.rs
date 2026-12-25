@@ -290,7 +290,7 @@ mod tests {
             g.rows[0] = 1;
         }
         let typesetting = crate::Typesetting { mixed_writing: mixed, ..Default::default() };
-        let layout = lay_out(&font, text, 2, 13, std::path::Path::new("."), GBA_SCREEN, false, writing, &typesetting).unwrap();
+        let layout = lay_out(&font, text, 2, 13, std::path::Path::new("."), GBA_SCREEN, false, writing, &typesetting, Default::default()).unwrap();
         layout
             .lines
             .iter()

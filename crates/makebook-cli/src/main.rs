@@ -37,6 +37,9 @@ enum SongCommand {
         /// Stop after this many seconds
         #[arg(long, default_value_t = 600)]
         seconds: u32,
+        /// Convert without Makebook's MIDI bugs, as `book build --fix-midi`
+        #[arg(long)]
+        fix_midi: bool,
     },
 }
 
@@ -106,6 +109,12 @@ struct BuildArgs {
     /// reader) [default: midiinst.dat beside the template, if there]
     #[arg(long)]
     instruments: Option<PathBuf>,
+    /// Convert songs without Makebook's MIDI bugs (tempo events misread,
+    /// System Exclusive mishandled, long gaps wrapping, timing a little
+    /// fast), so they play at their real speed. Without it, songs are
+    /// converted exactly as Makebook converts them
+    #[arg(long)]
+    fix_midi: bool,
     /// Title shown by the reader (a GB book's first row) [default: the
     /// input's file name]
     #[arg(long)]
@@ -328,7 +337,7 @@ fn preview(book: &[u8], output: &std::path::Path, keys: &str, scale: u32) -> Res
 }
 
 /// Play a MIDI file through the reader's player into a WAV file.
-fn render_song(input: &std::path::Path, output: &std::path::Path, volume: &str, seconds: u32) -> Result<()> {
+fn render_song(input: &std::path::Path, output: &std::path::Path, volume: &str, seconds: u32, fix_midi: bool) -> Result<()> {
     use makebook_reader_core::music::{Player, RATE, SAMPLES};
     let level = match volume {
         "loud" => 0,
@@ -337,7 +346,8 @@ fn render_song(input: &std::path::Path, output: &std::path::Path, volume: &str, 
         _ => anyhow::bail!("--volume is loud, normal or quiet"),
     };
     let file = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
-    let song = makebook::midi::convert(&file).with_context(|| format!("converting {}", input.display()))?;
+    let how = if fix_midi { makebook::midi::Conversion::Fixed } else { makebook::midi::Conversion::Makebook };
+    let song = makebook::midi::convert_with(&file, how).with_context(|| format!("converting {}", input.display()))?;
     let mut player = Player::new();
     player.set_volume(level);
     player.play(&song.midi, song.percussion, false);
@@ -564,6 +574,7 @@ fn main() -> Result<()> {
                 compress_text: !a.no_compress,
                 base_dir: a.input.parent().map(PathBuf::from).unwrap_or_default(),
                 instruments,
+                midi: if a.fix_midi { makebook::midi::Conversion::Fixed } else { makebook::midi::Conversion::Makebook },
                 splashes: a
                     .splash
                     .iter()
@@ -590,8 +601,8 @@ fn main() -> Result<()> {
                     built.glyphs.len()
                 );
         }
-        Command::Song(SongCommand::Render { input, output, volume, seconds }) => {
-            render_song(&input, &output, &volume, seconds)?;
+        Command::Song(SongCommand::Render { input, output, volume, seconds, fix_midi }) => {
+            render_song(&input, &output, &volume, seconds, fix_midi)?;
         }
         Command::Book(BookCommand::Text { file }) => {
             let rom = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;

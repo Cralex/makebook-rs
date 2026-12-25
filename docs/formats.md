@@ -495,6 +495,17 @@ default 500,000 µs a beat). The conversion, from Makebook's code:
 A song that can't be read or converted is left out with "Error in file
 …", and its markup ignored (a `~p` link's end code is still written).
 
+**Fixed conversion** (`--fix-midi`, this project's option): the same
+output format and event filtering, without the bugs above. Tempo events
+are read whole; System Exclusive (`F0` and `F7`) is skipped by its length
+from the current position, and system messages don't take over the
+running status; times are computed without overflow, in the GBA's real
+frames (16,777,216 / 280,896 = 59.73 a second, where Makebook counts 60);
+delta times are written in full; the first event comes on time; a track
+that runs out without `FF 2F` ends there; SMPTE time divisions are
+converted; and the percussion channel is guessed from channel messages
+only. Books with songs then differ from Makebook's.
+
 ## GB book ROMs
 
 Verified by rebuilding 17 of the 20 Makebook 4.92 GB books in the corpus

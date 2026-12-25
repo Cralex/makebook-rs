@@ -71,6 +71,9 @@ pub struct Options {
     pub compress_text: bool,
     /// Folder that picture and song paths in the text are relative to.
     pub base_dir: PathBuf,
+    /// How songs are converted: as Makebook does (the default), or without
+    /// its bugs.
+    pub midi: midi::Conversion,
     /// Makebook's `midiinst.dat` (instrument table and samples), added to
     /// books with songs on Makebook's template. This project's reader
     /// doesn't need it.
@@ -129,6 +132,7 @@ impl Default for Options {
             pad_to_power_of_two: true,
             compress_text: true,
             base_dir: PathBuf::from("."),
+            midi: midi::Conversion::Makebook,
             instruments: None,
             scroll_language: 0,
             writing: Writing::Western,
@@ -508,6 +512,7 @@ pub(crate) struct Layout<'a> {
     text_music: Vec<(u32, u32)>,
     pub warnings: Vec<String>,
     base_dir: PathBuf,
+    midi: midi::Conversion,
 }
 
 /// A word: zero-width codes and characters up to the next space.
@@ -581,7 +586,7 @@ impl Layout<'_> {
             return Some(i as u32);
         }
         let path = self.base_dir.join(name);
-        let song = std::fs::read(&path).map_err(Error::from).and_then(|d| midi::convert(&d));
+        let song = std::fs::read(&path).map_err(Error::from).and_then(|d| midi::convert_with(&d, self.midi));
         match song {
             Ok(song) => {
                 self.songs.push((name.to_owned(), song));
@@ -1156,6 +1161,7 @@ pub(crate) fn lay_out<'a>(
     gb: bool,
     writing: Writing,
     typesetting: &'a Typesetting,
+    midi: midi::Conversion,
 ) -> Result<Layout<'a>, Error> {
     let mut layout = Layout {
         screen,
@@ -1181,6 +1187,7 @@ pub(crate) fn lay_out<'a>(
         text_music: Vec::new(),
         warnings: Vec::new(),
         base_dir: base_dir.to_owned(),
+        midi,
     };
     let styled = style::apply(source, typesetting.markdown, &layout.fonts());
     let replaced;
@@ -1242,7 +1249,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             )));
         }
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing, &opts.typesetting)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing, &opts.typesetting, opts.midi)?;
     if ours {
         // This project's reader doesn't decode JPEG: store the pixels.
         for (_, p) in &mut layout.pictures {

@@ -41,6 +41,9 @@ Early work. What works today:
   This project's reader plays them with instruments of its own; books on
   Makebook's template also need `midiinst.dat` from your copy of Makebook.
   `song render` plays a MIDI file as the reader would, into a WAV file.
+  `--fix-midi` converts songs without Makebook's MIDI bugs, so they play
+  at their real speed (by default they are converted exactly as Makebook
+  converts them).
 - Building GB books from text, with `book.gb` from Makebook 4.92b: the same
   layout, chapters and volumes, and 1-bit BMP pictures. GB books have no
   links or songs. Books rebuild byte for byte the same as Makebook's, apart
@@ -84,12 +87,7 @@ Planned:
    and PDF.
 2. A GB reader and an 8-pixel font for it, so GB books need no original
    files either.
-3. An option to convert songs without Makebook's MIDI bugs (tempo changes
-   misread, System Exclusive skipped from the wrong place and its data bytes
-   read as delays, 32-bit overflow on
-   long gaps, missing zero groups in long delta times; see
-   `docs/formats.md`), keeping the compatible conversion as the default.
-4. Accept more picture files than Makebook does (GB pictures of any width or
+3. Accept more picture files than Makebook does (GB pictures of any width or
    height, other BMP types, converting colour to 1 bit), as an option beside
    Makebook's checks.
 
