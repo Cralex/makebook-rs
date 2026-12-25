@@ -6,6 +6,9 @@
 //! `--wait` frames (default 60) to draw, or as many as `key~frames` says. Several outputs: give OUT as a
 //! pattern with `#` (out-#.png) and keys separated by `/` to save after
 //! each group (`a/down/down`).
+//!
+//! `--time KEY` presses KEY once after the other keys and prints how many
+//! frames pass from the press until the screen stops changing.
 
 use mizu_core::{GameBoy, GameBoyConfig, JoypadButton};
 
@@ -39,6 +42,7 @@ fn main() {
     let mut dmg = false;
     let mut keys = String::new();
     let mut wait = 60;
+    let mut time = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -46,6 +50,10 @@ fn main() {
             "--keys" => {
                 i += 1;
                 keys = args[i].clone();
+            }
+            "--time" => {
+                i += 1;
+                time = Some(args[i].clone());
             }
             "--wait" => {
                 i += 1;
@@ -91,6 +99,27 @@ fn main() {
         }
         let path = if out.contains('#') { out.replace('#', &n.to_string()) } else { out.clone() };
         save(&gb, &path);
+    }
+    if let Some(key) = time {
+        // Count frames from the press to the last one that changed the screen.
+        let mut last = gb.screen_buffer().to_vec();
+        let mut changed = 0;
+        gb.press_joypad(button(&key));
+        for frame in 1..=600 {
+            if frame == 4 {
+                gb.release_joypad(button(&key));
+            }
+            gb.clock_for_frame();
+            let now = gb.screen_buffer();
+            if now != last.as_slice() {
+                changed = frame;
+                last = now.to_vec();
+            }
+            if frame - changed > 60 {
+                break;
+            }
+        }
+        println!("{changed} frames");
     }
     std::fs::remove_dir_all(&dir).ok();
 }

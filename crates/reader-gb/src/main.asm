@@ -10,8 +10,16 @@
 ; area is switched at line 72 (a LYC interrupt) from $8000 to $8800/$9000.
 ; The top half's tiles are at $8000-$8B3F, the bottom half's at $8CC0-$97FF.
 ; Tiles are numbered down each column, so a column of pixels is a run of
-; bytes. Pages are drawn into a copy in WRAM (one bit a pixel: only the first
-; bitplane is used), then copied to VRAM while the LCD allows it.
+; rows. Pages are drawn into a copy in WRAM laid out as tiles are, two bytes
+; a row: the first (bitplane 0) for the top half of the screen, the second
+; (bitplane 1) for the bottom half.
+;
+; On the original Game Boy the copy goes to the tiles on screen, plane 0 of
+; each, while the LCD allows it. On a Game Boy Color the copy is used as it
+; is: 180 tiles, each shown twice, in the top half with a palette that shows
+; plane 0 and in the bottom half with one that shows plane 1. So there is
+; room for two screens: the page is copied by DMA to the one not shown, which
+; is then shown, and the tile data area need not be switched at line 72.
 
 ; ---- Hardware
 
@@ -24,6 +32,11 @@ DEF rLYC   EQU $FF45
 DEF rBGP   EQU $FF47
 DEF rKEY1  EQU $FF4D
 DEF rVBK   EQU $FF4F
+DEF rHDMA1 EQU $FF51
+DEF rHDMA2 EQU $FF52
+DEF rHDMA3 EQU $FF53
+DEF rHDMA4 EQU $FF54
+DEF rHDMA5 EQU $FF55
 DEF rBCPS  EQU $FF68
 DEF rBCPD  EQU $FF69
 DEF rIE    EQU $FFFF
@@ -49,14 +62,19 @@ DEF KEY_DOWN   EQU 7
 
 DEF LCDC_TOP EQU $91        ; LCD on, tiles at $8000, map $9800, BG on
 DEF LCDC_LOW EQU $81        ; the same, tiles at $8800/$9000
+DEF LCDC_SECOND EQU $89     ; GBC: tiles at $8800/$9000, map $9C00
 DEF SCREEN_W EQU 160
 DEF SCREEN_H EQU 144
 DEF SPLIT_Y EQU 72          ; first line of the bottom half
 DEF COLUMNS EQU 20
-DEF HALF EQU COLUMNS * SPLIT_Y ; bytes of the bitmap for each half
+DEF COL_BYTES EQU 2 * SPLIT_Y ; a column of the copy (both halves)
+DEF BUFFER_LEN EQU COLUMNS * COL_BYTES
 DEF VRAM_TOP EQU $8000
 DEF VRAM_LOW EQU $8CC0      ; signed tile -52
 DEF LOW_TILE_BIAS EQU 52
+DEF SCREEN_TILES EQU COLUMNS * 9 ; the tiles of a half
+DEF VRAM_SECOND EQU VRAM_TOP + 16 * SCREEN_TILES ; GBC: the second screen
+DEF GLYPHS EQU $160         ; glyph numbers: $00-$5F, $60 + $00-$FF
 
 ; ---- The book (header fields the builder writes)
 
@@ -84,9 +102,12 @@ DEF MODE_CHAPTER EQU 2
 DEF MODE_VOLUME EQU 3
 
 DEF STATE_LEN EQU 16
+DEF READY_TRIED EQU 1       ; hReady: nothing prepared
+DEF READY EQU 2             ; the screen not shown has wReadyTop's
 DEF SAVE_DELAY EQU 90       ; frames after a change before it is saved
 DEF REPEAT_DELAY EQU 18     ; frames before Up and Down repeat
 DEF REPEAT_EVERY EQU 4
+DEF QUEUE_LEN EQU 8         ; frames of presses waiting
 
 ; ---- Vectors and header
 
@@ -110,14 +131,45 @@ SECTION "interrupts", ROM0
 
 VBlank:
     push af
-    ld a, LCDC_TOP
+    ldh a, [hLCDC]
     ldh [rLCDC], a
     ld a, 1
     ldh [hVBlank], a
+    ; The keys, every frame even while a page is being drawn: each frame's
+    ; presses go in a queue for the main loop (see TakeKey).
+    push bc
+    push hl
+    call ReadKeys
+    ld a, [wPressed]
+    and a
+    jr z, .keys
+    ld b, a
+    ldh a, [hQueuedKeys]
+    or b
+    ldh [hQueuedKeys], a
+    ldh a, [hQueueIn]
+    ld c, a
+    inc a
+    and QUEUE_LEN - 1
+    ld l, a
+    ldh a, [hQueueOut]
+    cp l
+    jr z, .keys             ; full
+    ld a, l
+    ldh [hQueueIn], a
+    ld a, c
+    add LOW(hQueue)
+    ld c, a
+    ld a, b
+    ldh [c], a
+.keys:
+    pop hl
+    pop bc
     pop af
     reti
 
-; At line 71: switch the tile data area in its HBlank, for line 72 on.
+; At line 71: switch the tile data area in its HBlank, for line 72 on (on
+; the original Game Boy only).
 Stat:
     push af
 .wait:
@@ -136,6 +188,13 @@ SECTION "main", ROM0
 Start:
     di
     ld sp, $E000
+    ld hl, $FF80            ; clear HRAM (keeping a)
+    ld c, $7F
+.hram:
+    ld [hl], 0
+    inc hl
+    dec c
+    jr nz, .hram
     cp $11                  ; A is $11 on a Game Boy Color
     ld a, 0
     jr nz, .dmg
@@ -184,11 +243,12 @@ Start:
     ld bc, $1F00
     xor a
     call Fill
-    xor a
-    ldh [hVBlank], a
+    ld a, LCDC_TOP
+    ldh [hLCDC], a
 
     call InitMap
     call LoadHeader
+    call ScanGlyphs
     call ScanMarks
     call LoadState
     call Layout
@@ -203,28 +263,202 @@ Start:
     ldh [rLYC], a
     ld a, $40               ; LYC interrupt
     ldh [rSTAT], a
-    ld a, LCDC_TOP
+    ldh a, [hLCDC]
     ldh [rLCDC], a
     xor a
     ldh [rIF], a
+    ldh a, [hIsCGB]
+    and a
     ld a, %00000011         ; VBlank, STAT
+    jr z, .interrupts
+    ld a, %00000001         ; VBlank: no switch at line 72
+.interrupts:
     ldh [rIE], a
     ei
 
 MainLoop:
+    call TakeKey
+    jr nz, .key
     call WaitVBlank
-    call ReadKeys
+    call TakeKey
+.key:
     call HandleKeys
     ld a, [wDirty]
     and a
     jr z, .drawn
     xor a
     ld [wDirty], a
+    call ShowReady
+    jr c, .drawn
     call Render
     call Present
 .drawn:
     call MaybeSave
+    call Prepare
     jr MainLoop
+
+; TakeKey: wPressed = the next presses from the queue, or 0 (and z).
+TakeKey:
+    di
+    ldh a, [hQueueOut]
+    ld b, a
+    ldh a, [hQueueIn]
+    cp b
+    jr z, .none
+    ld a, b
+    add LOW(hQueue)
+    ld c, a
+    ldh a, [c]
+    ld [wPressed], a
+    ld a, b
+    inc a
+    and QUEUE_LEN - 1
+    ldh [hQueueOut], a
+    ld b, a
+    ldh a, [hQueueIn]
+    cp b
+    jr nz, .more
+    xor a                   ; none left
+    ldh [hQueuedKeys], a
+.more:
+    ld a, [wPressed]
+    and a
+    ei
+    ret
+.none:
+    xor a
+    ld [wPressed], a
+    ei
+    ret
+
+; Prepare: draw the screen Down would show (or the text's first, from the
+; cover) ahead, for ShowReady: on a Game Boy Color on the screen not shown,
+; on the original Game Boy in wReadyBuffer.
+Prepare:
+    ldh a, [hReady]
+    and a
+    ret nz
+    ldh a, [hQueuedKeys]    ; keys first
+    and a
+    ret nz
+    ld a, READY_TRIED
+    ldh [hReady], a
+    ld hl, wSavedTop
+    ld de, wTop
+    call Copy4
+    ld a, [wScreen]
+    ld [wSavedScreen], a
+    cp SCREEN_TEXT
+    jr z, .text
+    ld a, SCREEN_TEXT       ; from the cover: the text where it opens (any
+    ld [wScreen], a         ; key shows it: no stopping for keys)
+    xor a
+    ldh [hStopFor], a
+    jr .draw
+.text:
+    ld a, ~(1 << KEY_DOWN)  ; stop for keys other than Down
+    ldh [hStopFor], a
+    ld a, 1
+    ld [wDown], a
+    call Step
+    ld a, [wDirty]
+    and a
+    ret z                   ; at the end: nothing further
+    xor a
+    ld [wDirty], a
+.draw:
+    ld hl, wReadyTop
+    ld de, wTop
+    call Copy4
+    ld a, [wMode]
+    ld [wReadyMode], a
+    ld a, [wBars]
+    ld [wReadyBars], a
+    ld a, 1
+    ldh [hPreparing], a
+    call Render
+    xor a
+    ldh [hPreparing], a
+    ldh a, [hStopped]
+    and a
+    jr z, .drawn
+    xor a                   ; stopped: try again later
+    ldh [hStopped], a
+    ldh [hReady], a
+    jr .restore
+.drawn:
+    ldh a, [hIsCGB]
+    and a
+    jr z, .keep
+    call CopyToHidden
+    jr .ready
+.keep:
+    call KeepBuffer
+.ready:
+    ld a, READY
+    ldh [hReady], a
+.restore:
+    ld hl, wTop
+    ld de, wSavedTop
+    call Copy4
+    ld a, [wSavedScreen]
+    ld [wScreen], a
+    ret
+
+; ShowReady: carry if the screen to show is the one Prepare drew, now shown.
+; Either way, that one is gone.
+ShowReady:
+    ldh a, [hReady]
+    cp READY
+    ld a, 0
+    ldh [hReady], a
+    jr nz, .no
+    ld a, [wScreen]
+    cp SCREEN_TEXT
+    jr nz, .no
+    ld hl, wTop
+    ld de, wReadyTop
+    call Cmp32
+    jr nz, .no
+    ld a, [wMode]
+    ld b, a
+    ld a, [wReadyMode]
+    cp b
+    jr nz, .no
+    ld a, [wBars]
+    ld b, a
+    ld a, [wReadyBars]
+    cp b
+    jr nz, .no
+    ldh a, [hIsCGB]
+    and a
+    jr z, .dmg
+    call Flip
+    scf
+    ret
+.dmg:
+    ld hl, wReadyBuffer
+    call PresentDMG
+    scf
+    ret
+.no:
+    and a
+    ret
+
+; KeepBuffer: copy wBuffer to wReadyBuffer.
+KeepBuffer:
+    ld hl, wReadyBuffer
+    ld de, wBuffer
+    ld b, BUFFER_LEN / 16
+.loop:
+REPT 16
+    ld a, [de]
+    inc de
+    ld [hl+], a
+ENDR
+    dec b
+    jr nz, .loop
+    ret
 
 WaitVBlank:
     xor a
@@ -260,8 +494,13 @@ Copy:
     ret
 
 ; The background map: tile (row, column) is column * 9 + row in the top
-; half, column * 9 + row - 9 - 52 (signed) in the bottom half.
+; half, column * 9 + row - 9 - 52 (signed) in the bottom half. On a Game Boy
+; Color, column * 9 + row - 9 with palette 1 (plane 1), and a second map at
+; $9C00 for the second screen, 180 tiles on.
 InitMap:
+    ldh a, [hIsCGB]
+    and a
+    jr nz, InitMapsCGB
     ld hl, $9800
     ld b, 0
 .row:
@@ -281,6 +520,56 @@ InitMap:
     jr nz, .column
     ld de, 32 - COLUMNS
     add hl, de
+    inc b
+    ld a, b
+    cp 18
+    jr nz, .row
+    ret
+
+InitMapsCGB:
+    ld hl, $9800
+    ld c, 0
+    call .map
+    ld hl, $9C00
+    ld c, SCREEN_TILES
+    call .map
+    ld a, 1
+    ldh [rVBK], a
+    ld hl, $9800 + 9 * 32
+    ld bc, 9 * 32
+    ld a, 1                 ; palette 1
+    call Fill
+    ld hl, $9C00 + 9 * 32
+    ld bc, 9 * 32
+    ld a, 1
+    call Fill
+    xor a
+    ldh [rVBK], a
+    ret
+.map:
+    ld b, 0
+.row:
+    ld a, b
+    cp 9
+    jr c, .top
+    sub 9
+.top:
+    add c
+    ld e, a
+    ld d, COLUMNS
+.column:
+    ld a, e
+    ld [hl+], a
+    add 9
+    ld e, a
+    dec d
+    jr nz, .column
+    ld a, l
+    add 32 - COLUMNS
+    ld l, a
+    adc h
+    sub l
+    ld h, a
     inc b
     ld a, b
     cp 18
@@ -1035,13 +1324,30 @@ ApplyScheme:
     add hl, de
     ld a, $80               ; palette 0, colour 0, then on
     ldh [rBCPS], a
-    ld b, 4
-.loop:
+    ; Palette 0 (plane 0): paper, ink, paper, ink. Palette 1 (plane 1):
+    ; paper, paper, ink, ink.
+    ld de, CgbOrder
+    ld c, 8
+.colour:
+    ld a, [de]
+    inc de
+    push hl
+    add l
+    ld l, a
+    adc h
+    sub l
+    ld h, a
     ld a, [hl+]
     ldh [rBCPD], a
-    dec b
-    jr nz, .loop
+    ld a, [hl]
+    ldh [rBCPD], a
+    pop hl
+    dec c
+    jr nz, .colour
     ret
+
+CgbOrder:
+    db 0, 2, 0, 2, 0, 0, 2, 2
 
 ; Shades of colours 0 (paper) and 1 (ink): BGP's bits 1-0 and 3-2.
 DmgSchemes:
@@ -1068,10 +1374,7 @@ CgbSchemes:
 
 ; Render: draw the screen into wBuffer.
 Render:
-    ld hl, wBuffer
-    ld bc, 2 * HALF
-    xor a
-    call Fill
+    call ClearBuffer
     xor a
     ld [wPenOffset], a
     ld a, [wScreen]
@@ -1109,6 +1412,18 @@ Render:
     xor a
     ld [wPenY], a
 .line:
+    ldh a, [hPreparing]     ; drawing ahead: stop for other keys
+    and a
+    jr z, .draw
+    ldh a, [hStopFor]
+    ld b, a
+    ldh a, [hQueuedKeys]
+    and b
+    jr z, .draw
+    ld a, 1
+    ldh [hStopped], a
+    ret
+.draw:
     call NextLine
     jr c, .bar
     call SelectGlyphs
@@ -1504,14 +1819,129 @@ GlyphWidth:
     xor a
     ret
 
+; ClearBuffer: clear wBuffer.
+ClearBuffer:
+    ld hl, wBuffer
+    ld b, BUFFER_LEN / 16
+    xor a
+.loop:
+REPT 16
+    ld [hl+], a
+ENDR
+    dec b
+    jr nz, .loop
+    ret
+
+; ScanGlyphs: for DrawGlyph, how far each glyph moves the pen
+; (wGlyphAdvance) and its extent (wGlyphInfo, 4 bytes a glyph): how many
+; rows have pixels, the first of them, and its left and right bytes ORed
+; down the rows.
+ScanGlyphs:
+    call SelectGlyphs
+    ld de, 0
+.glyph:
+    push de
+    call GlyphAddress
+    inc hl
+    pop de
+    push de
+    ld bc, 0                ; c, b: the bytes ORed
+    ld a, $FF
+    ld [wScanTop], a
+    xor a
+    ld [wScanRow], a
+    ld [wScanLast], a
+    ld a, [wFontHeight]
+    and a
+    jr z, .store
+.row:
+    ld a, [hl+]
+    ld d, a
+    or c
+    ld c, a
+    ld a, [hl+]
+    ld e, a
+    or b
+    ld b, a
+    ld a, d
+    or e
+    jr z, .blank
+    ld a, [wScanRow]
+    ld [wScanLast], a
+    ld a, [wScanTop]
+    inc a
+    jr nz, .blank
+    ld a, [wScanRow]
+    ld [wScanTop], a
+.blank:
+    ld a, [wFontHeight]
+    ld d, a
+    ld a, [wScanRow]
+    inc a
+    ld [wScanRow], a
+    cp d
+    jr nz, .row
+.store:
+    pop de
+    ; rows (0 if none), the first row, the bytes ORed
+    ld a, [wScanTop]
+    ld l, a
+    ld h, 0
+    inc a
+    jr z, .empty
+    ld a, [wScanLast]
+    sub l
+    inc a
+    ld h, a
+.empty:
+    push hl
+    ld h, d
+    ld l, e
+    add hl, hl
+    add hl, hl
+    push de
+    ld de, wGlyphInfo
+    add hl, de
+    pop de
+    pop af                  ; a: rows, f: (the first row)
+    ld [hl+], a
+    ld a, [wScanTop]
+    ld [hl+], a
+    ld a, c
+    ld [hl+], a
+    ld a, b
+    ld [hl], a
+    ; how far it moves the pen (0 for a combining glyph)
+    push de
+    call GlyphAddress
+    ld a, [hl]
+    pop de
+    bit 7, a
+    jr z, .moves
+    xor a
+.moves:
+    and $1F
+    ld hl, wGlyphAdvance
+    add hl, de
+    ld [hl], a
+    inc de
+    ld a, d
+    cp HIGH(GLYPHS)
+    jp nz, .glyph
+    ld a, e
+    cp LOW(GLYPHS)
+    jp nz, .glyph
+    ret
+
 ; BufferAddress: hl = the byte of column b at line a. Keeps bc, de.
 BufferAddress:
     ld hl, wBuffer
     cp SPLIT_Y
     jr c, .top
     sub SPLIT_Y
-    ld hl, wBuffer + HALF
+    ld hl, wBuffer + 1
 .top:
+    add a
     add l
     ld l, a
     adc h
@@ -1535,21 +1965,23 @@ BufferAddress:
 
 ColumnOffsets:
 FOR COL, COLUMNS
-    dw COL * SPLIT_Y
+    dw COL * COL_BYTES
 ENDR
 
 ; DrawGlyph: glyph de at (wPenX + wPenOffset, wPenY), the glyph bank
 ; selected; wPenX moves on by its width.
+;
+; A glyph's rows are two bytes, 16 pixels; at a pen x of 8 × column + shift
+; they cover columns column to column + 2. Each of the two bytes of a row
+; goes into two columns: shifted right by the shift into its own, and the
+; bits shifted out into the next. The shifts are looked up (ShiftTables),
+; and each of those four parts is drawn down the glyph's rows in one go, or
+; skipped when it has no pixels (from the glyph's extent, see ScanGlyphs).
 DrawGlyph:
-    call GlyphAddress
-    ld a, [hl+]
-    ld c, a
-    and $1F
-    bit 7, c
-    jr z, .advance
-    xor a
-.advance:
-    ld [wAdvance], a
+    ld hl, wGlyphAdvance
+    add hl, de
+    ld a, [hl]
+    ldh [hAdvance], a
     ld a, [wPenOffset]
     ld b, a
     ld a, [wPenX]
@@ -1559,117 +1991,152 @@ DrawGlyph:
     jp nc, .done
     ld b, a
     and 7
-    ld [wShift], a
+    add a
+    add HIGH(ShiftTables)
+    ldh [hPage], a
     ld a, b
     srl a
     srl a
     srl a
-    ld b, a                 ; column
-    ld a, COLUMNS
-    sub b
-    cp 3
-    jr c, .columns
-    ld a, 3
-.columns:
-    ld [wColumns], a
+    ldh [hCol], a
+
+    ; Its extent: rows, the first row, the two bytes ORed down the rows.
+    ld h, d
+    ld l, e
+    add hl, hl
+    add hl, hl
+    ld bc, wGlyphInfo
+    add hl, bc
+    ld a, [hl+]
+    and a
+    jp z, .done
+    ldh [hRows], a
+    ld a, [hl+]
+    ld c, a                 ; the first row
+    ld a, [hl+]
+    ldh [hOr0], a
+    ld a, [hl]
+    ldh [hOr1], a
+
+    ; The first row's bytes: the record ($4000 + 33 × glyph) + 1 + 2 × row.
+    ld h, d
+    ld l, e
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, de
+    ld de, $4001
+    add hl, de
+    ld a, c
+    add a
+    add l
+    ldh [hSrc], a
+    ld a, 0
+    adc h
+    ldh [hSrc + 1], a
+
+    ; The first row's line, and the rows that fit on the screen.
     ld a, [wPenY]
+    add c
+    jp c, .done
     cp SCREEN_H
     jp nc, .done
-    ld [wRowY], a
-    push hl
-    call BufferAddress
-    ld a, l
-    ld [wDest], a
-    ld a, h
-    ld [wDest + 1], a
-    pop hl
-    ld a, [wFontHeight]
-    and a
-    jr z, .done
-    ld [wRows], a
-.row:
-    ld a, [hl+]
-    ld b, a
-    ld a, [hl+]
     ld c, a
-    or b
-    jr z, .next
-    push hl
-    ld e, 0
-    ld a, [wShift]
-    and a
-    jr z, .shifted
+    ld a, SCREEN_H
+    sub c
     ld d, a
-.shift:
-    srl b
-    rr c
-    rr e
-    dec d
-    jr nz, .shift
-.shifted:
-    ld a, [wDest]
-    ld l, a
-    ld a, [wDest + 1]
-    ld h, a
-    ld a, b
-    or [hl]
-    ld [hl], a
-    ld a, [wColumns]
-    dec a
-    jr z, .written
-    ld d, a
-    ld a, l
-    add SPLIT_Y
-    ld l, a
-    jr nc, .second
-    inc h
-.second:
+    ldh a, [hRows]
+    cp d
+    jr c, .fits
+    ld a, d
+.fits:
+    ld e, a
+    ; Rows in the top half, then in the bottom half (hRows2).
+    ld d, 0
     ld a, c
-    or [hl]
-    ld [hl], a
-    dec d
-    jr z, .written
-    ld a, l
-    add SPLIT_Y
-    ld l, a
-    jr nc, .third
-    inc h
-.third:
-    ld a, e
-    or [hl]
-    ld [hl], a
-.written:
-    pop hl
-.next:
-    ; Down a line: the next byte, or the bottom half's first.
-    push hl
-    ld a, [wDest]
-    ld l, a
-    ld a, [wDest + 1]
-    ld h, a
-    ld de, 1
-    ld a, [wRowY]
-    inc a
-    ld [wRowY], a
     cp SPLIT_Y
-    jr nz, .down
-    ld de, HALF - SPLIT_Y + 1
-.down:
-    add hl, de
-    ld a, l
-    ld [wDest], a
-    ld a, h
-    ld [wDest + 1], a
-    pop hl
-    ld a, [wRowY]
-    cp SCREEN_H
-    jr nc, .done
-    ld a, [wRows]
-    dec a
-    ld [wRows], a
-    jr nz, .row
+    jr nc, .parts
+    ld a, SPLIT_Y
+    sub c                   ; rows left in the top half
+    cp e
+    jr nc, .parts
+    ld d, a
+    ld a, e
+    sub d
+    ld e, d
+    ld d, a
+.parts:
+    ld a, e
+    ldh [hRows], a
+    ld a, d
+    ldh [hRows2], a
+    ; The first row's place in a column: 2 × line in the top half, 2 ×
+    ; (line - 72) + 1 in the bottom half.
+    ld a, c
+    cp SPLIT_Y
+    jr c, .top
+    sub SPLIT_Y
+    add a
+    inc a
+    jr .row
+.top:
+    add a
+.row:
+    ldh [hRowOff], a
+    ldh a, [hCol]
+    add a
+    add LOW(ColumnBase)
+    ld l, a
+    ld h, HIGH(ColumnBase)
+    ld a, [hl+]
+    ldh [hBase], a
+    ld a, [hl]
+    ldh [hBase + 1], a
+
+    ; The left byte into its column and the next, the right byte into the
+    ; next and the one after.
+    ldh a, [hOr0]
+    ld l, a
+    ldh a, [hPage]
+    ld h, a
+    ld a, [hl]
+    and a
+    ld c, 0
+    call nz, Pass
+    call NextColumn
+    jr c, .done
+    ldh a, [hOr0]
+    ld l, a
+    ldh a, [hPage]
+    inc a
+    ld h, a
+    ld a, [hl]
+    and a
+    ld c, 0
+    call nz, Pass
+    ldh a, [hOr1]
+    ld l, a
+    ldh a, [hPage]
+    ld h, a
+    ld a, [hl]
+    and a
+    ld c, 1
+    call nz, Pass
+    call NextColumn
+    jr c, .done
+    ldh a, [hOr1]
+    ld l, a
+    ldh a, [hPage]
+    inc a
+    ld h, a
+    ld a, [hl]
+    and a
+    ld c, 1
+    call nz, Pass
 .done:
-    ld a, [wAdvance]
+    ldh a, [hAdvance]
     ld b, a
     ld a, [wPenX]
     add b
@@ -1677,6 +2144,92 @@ DrawGlyph:
     ld a, $FF
 .moved:
     ld [wPenX], a
+    ret
+
+; NextColumn: on to the next column; carry if it is off the screen.
+NextColumn:
+    ldh a, [hCol]
+    inc a
+    ldh [hCol], a
+    cp COLUMNS
+    ccf
+    ret c
+    ldh a, [hBase]
+    add COL_BYTES
+    ldh [hBase], a
+    ret nc
+    ldh a, [hBase + 1]
+    inc a
+    ldh [hBase + 1], a
+    and a                   ; no carry
+    ret
+
+; Pass: OR byte c (0 left, 1 right) of each of the glyph's rows, through the
+; table at page h, into the column at hBase.
+Pass:
+    ld a, h
+    ldh [hTable], a
+    ldh a, [hSrc]
+    add c
+    ld e, a
+    ldh a, [hSrc + 1]
+    adc 0
+    ld d, a
+    ldh a, [hBase]
+    ld l, a
+    ldh a, [hBase + 1]
+    ld h, a
+    ldh a, [hRowOff]
+    add l
+    ld c, a
+    ld a, 0
+    adc h
+    ld b, a
+    ldh a, [hRows]
+    call OrRun
+    ldh a, [hRows2]
+    and a
+    ret z
+    ldh a, [hBase]          ; de has gone on to the rows for the bottom
+    inc a                   ; (column bases are even)
+    ld c, a
+    ldh a, [hBase + 1]
+    ld b, a
+    ldh a, [hRows2]
+    jp OrRun
+
+; OrRun: a rows (1-16), from de (every second byte) through the table at
+; page hTable, ORed into bc (every second byte). de and bc move on.
+OrRun:
+    ld l, a
+    ld a, 16
+    sub l
+    ld l, a
+    add a
+    add a
+    add a
+    add l                   ; 9 bytes a row
+    add LOW(OrRows)
+    ld l, a
+    ld a, 0
+    adc HIGH(OrRows)
+    ld h, a
+    push hl
+    ldh a, [hTable]
+    ld h, a
+    ret
+OrRows:
+REPT 16
+    ld a, [de]
+    inc de
+    inc de
+    ld l, a
+    ld a, [bc]
+    or [hl]
+    ld [bc], a
+    inc bc
+    inc bc
+ENDR
     ret
 
 ; Invert: flip the pixels from wInvX0 to wInvX1 (not included), lines
@@ -1745,12 +2298,13 @@ Invert:
     ld a, [hl]
     xor d
     ld [hl+], a
+    inc hl
     inc c
     ld a, c
     cp SPLIT_Y
     jr nz, .samehalf
     push de
-    ld de, HALF - SPLIT_Y
+    ld de, 1 - COL_BYTES
     add hl, de
     pop de
 .samehalf:
@@ -1768,31 +2322,152 @@ Invert:
     ld [wInvCol], a
     jr .column
 
-; Present: copy wBuffer to VRAM, a byte at a time while the LCD isn't
-; reading VRAM (modes 0 and 1); the second bitplane stays 0.
+; Present: show wBuffer.
 Present:
+    ldh a, [hIsCGB]
+    and a
+    jr nz, PresentCGB
     ld hl, wBuffer
+    ; fall through
+
+; PresentDMG: on the original Game Boy, copy the copy at hl to the tiles on
+; screen (to plane 0: the top half's bytes, then the bottom half's), a tile
+; (8 rows) at the start of each HBlank. From there to the next line's mode 3
+; is 71 M-cycles; the 8 rows take at most 63.
+PresentDMG:
+    push hl
     ld de, VRAM_TOP
     call .half
-    ld hl, wBuffer + HALF
+    pop hl
+    inc hl
     ld de, VRAM_LOW
 .half:
-    ld bc, HALF
-.loop:
-    di
-.wait:
+    ld b, SCREEN_TILES
+    ldh a, [rLCDC]
+    bit 7, a
+    jr z, .off
+.tile:
+    ; Mode 3, interrupts allowed (the switch at line 71 waits for its
+    ; HBlank), then the start of mode 0 with them held off.
+.mode3:
     ldh a, [rSTAT]
-    and 2
-    jr nz, .wait
+    and 3
+    cp 3
+    jr nz, .mode3
+    di
+.mode0:
+    ldh a, [rSTAT]
+    and 3
+    jr nz, .mode0
+REPT 7
+    ld a, [hl+]             ; a tile is 16 bytes, aligned: no carries
+    ld [de], a
+    inc l
+    inc e
+    inc e
+ENDR
     ld a, [hl+]
     ld [de], a
     ei
+    inc hl
     inc de
     inc de
-    dec bc
+    dec b
+    jr nz, .tile
+    ret
+.off:                       ; the LCD is off (at the start): no waiting
+    ld c, 8
+.row:
+    ld a, [hl+]
+    ld [de], a
+    inc hl
+    inc de
+    inc de
+    dec c
+    jr nz, .row
+    dec b
+    jr nz, .off
+    ret
+
+; PresentCGB: copy wBuffer to the screen not shown, then show it.
+PresentCGB:
+    call CopyToHidden
+    jr Flip
+
+; CopyToHidden: copy wBuffer by DMA to the screen not shown.
+CopyToHidden:
+    ld de, VRAM_SECOND
+    ldh a, [hFront]
+    and a
+    jr z, .second
+    ld de, VRAM_TOP
+.second:
+    ld hl, wBuffer
+    ld a, 128
+    call Dma
+    ld a, BUFFER_LEN / 16 - 128
+    jp Dma
+
+; Flip: show the other screen from the next frame (waiting for it).
+Flip:
+    ldh a, [hFront]
+    xor 1
+    ldh [hFront], a
+    ld a, LCDC_TOP
+    jr z, .shown
+    ld a, LCDC_SECOND
+.shown:
+    ldh [hLCDC], a          ; for the vertical blank to set
+    ldh a, [rLCDC]
+    bit 7, a
+    ret z                   ; (the LCD is off: Start sets it)
+    jp WaitVBlank
+
+; Dma: copy a × 16 bytes (1-128) from hl to VRAM at de; hl and de move on.
+; With the LCD on, a block in each HBlank (the CPU waits for the end);
+; with it off, all at once.
+Dma:
+    ld b, a
+    ld a, h
+    ldh [rHDMA1], a
+    ld a, l
+    ldh [rHDMA2], a
+    ld a, d
+    ldh [rHDMA3], a
+    ld a, e
+    ldh [rHDMA4], a
     ld a, b
-    or c
-    jr nz, .loop
+    swap a
+    ld c, a
+    and $F0
+    add l
+    ld l, a
+    ld a, c
+    and $0F
+    adc h
+    ld h, a
+    ld a, c
+    and $F0
+    add e
+    ld e, a
+    ld a, c
+    and $0F
+    adc d
+    ld d, a
+    dec b
+    ldh a, [rLCDC]
+    bit 7, a
+    ld a, b
+    jr z, .now
+    or $80
+    ldh [rHDMA5], a
+.wait:
+    ldh a, [rHDMA5]
+    bit 7, a
+    jr z, .wait
+    ret
+.now:
+    ldh [rHDMA5], a
     ret
 
 ; ---- The save
@@ -1924,11 +2599,35 @@ MaybeSave:
     ld [RAM_ENABLE], a
     ret
 
+; Byte v shifted right by s (page 2s) and the bits shifted out, at the
+; left of the next byte (page 2s + 1).
+SECTION "shift tables", ROM0, ALIGN[8]
+ShiftTables:
+FOR S, 8
+    FOR V, 256
+        db V >> S
+    ENDR
+    FOR V, 256
+        db (V << (8 - S)) & $FF
+    ENDR
+ENDR
+
+SECTION "column bases", ROM0, ALIGN[6]
+ColumnBase:
+FOR COL, COLUMNS
+    dw wBuffer + COL * COL_BYTES
+ENDR
+
 ; ---- Memory
 
 SECTION "buffer", WRAM0[$C000]
-wBuffer: ds 2 * HALF
+wBuffer: ds BUFFER_LEN
 wLine: ds 256
+wGlyphInfo: ds 4 * GLYPHS
+wGlyphAdvance: ds GLYPHS
+
+SECTION "ready buffer", WRAM0
+wReadyBuffer: ds BUFFER_LEN
 
 SECTION "variables", WRAM0
 wTextBank: ds 2
@@ -1971,12 +2670,9 @@ wIterLeft: ds 1
 wPenX: ds 1
 wPenY: ds 1
 wPenOffset: ds 1
-wAdvance: ds 1
-wShift: ds 1
-wColumns: ds 1
-wRows: ds 1
-wRowY: ds 1
-wDest: ds 2
+wScanTop: ds 1
+wScanRow: ds 1
+wScanLast: ds 1
 wSelStart: ds 1
 wSelEnd: ds 1
 wInvX0: ds 1
@@ -1989,7 +2685,33 @@ wNumber: ds 6
 wStateNew: ds STATE_LEN
 wStateSaved: ds STATE_LEN
 wUnsavedFor: ds 1
+wSavedTop: ds 4
+wSavedScreen: ds 1
+wReadyTop: ds 4
+wReadyMode: ds 1
+wReadyBars: ds 1
 
 SECTION "hram", HRAM
 hVBlank: ds 1
 hIsCGB: ds 1
+hLCDC: ds 1                 ; LCDC for each frame's start
+hFront: ds 1                ; GBC: the screen shown (0: the first)
+hQueue: ds QUEUE_LEN        ; keys pressed, for the main loop
+hQueueIn: ds 1
+hQueueOut: ds 1
+hQueuedKeys: ds 1           ; the keys in the queue, ORed
+hPreparing: ds 1            ; Render is drawing ahead
+hStopFor: ds 1              ; ... and stops for these keys
+hStopped: ds 1              ; ... and has
+hReady: ds 1                ; GBC: what Prepare has drawn (READY...)
+hPage: ds 1                 ; DrawGlyph's
+hTable: ds 1
+hAdvance: ds 1
+hCol: ds 1
+hRows: ds 1
+hRows2: ds 1
+hOr0: ds 1
+hOr1: ds 1
+hSrc: ds 2
+hBase: ds 2
+hRowOff: ds 1

@@ -40,30 +40,63 @@ Makebook's GB reader reads (see "GB book ROMs" in
 [formats.md](formats.md)): the header fields at 0x150-0x15F, text banks
 of sectors of lines, and a glyph bank.
 
-The screen is a bitmap: 360 tiles, each used once. The background reaches
-only 256 tiles at a time, so a LYC interrupt switches the tile data area at
-line 72; the top half's tiles are at 0x8000-0x8B3F, the bottom half's at
-0x8CC0-0x97FF (signed tiles −52 to 127), numbered down each column so a
-column of pixels is a run of bytes. A page is drawn into a copy in WRAM,
-one bit a pixel, then copied to VRAM a byte at a time while the LCD isn't
-reading it (modes 0 and 1); only the first bitplane is used, so the
-schemes are palettes of two colours. On a Game Boy Color the reader runs
-at double speed.
+The screen is a bitmap: 360 tiles, each used once, numbered down each
+column so a column of pixels is a run of rows. A page is drawn into a copy
+in WRAM laid out as tiles are, two bytes a row: bitplane 0 holds the top
+half of the screen, bitplane 1 the bottom half. Only two colours are used,
+so the schemes are palettes of two.
 
-A page takes about 0.2 seconds to appear on a Game Boy Color and 0.5 on
-the original, most of it drawing the glyphs.
+- **Game Boy Color.** The copy is used as it is: 180 tiles, each shown
+  twice, in the top half with a palette that shows plane 0 and in the bottom
+  half with one that shows plane 1 (the map's attributes choose). That
+  leaves room in VRAM for two screens (tiles 0-179 with the map at 0x9800,
+  tiles 180-359 with the map at 0x9C00). A page is copied by HDMA to the
+  screen not shown, which is then shown from the next frame, so it appears
+  all at once. The reader runs at double speed.
+- **Original Game Boy.** The background reaches only 256 tiles at a time,
+  so a LYC interrupt switches the tile data area at line 72: the top half's
+  tiles are at 0x8000-0x8B3F, the bottom half's at 0x8CC0-0x97FF (signed
+  tiles −52 to 127). Plane 0 of each is copied from the copy, a tile (8
+  rows) at the start of each HBlank: that takes at most 63 M-cycles of the
+  71 before the next line's mode 3.
+
+Glyphs are drawn a part at a time. A glyph's row is two bytes, and at a pen
+position of 8 × column + shift each byte goes into two columns: shifted
+right into its own, and the bits shifted out into the next. The shifts come
+from tables (16 pages, made by the assembler), and each part is drawn down
+the glyph's rows by unrolled code. At the start the reader notes each
+glyph's extent (its rows with pixels, and its bytes ORed down the rows), so
+blank rows and parts are skipped.
+
+While you read, the reader draws ahead the screen Down would show, or the
+text's first screen while the cover is shown. On a Game Boy Color it goes
+to the screen not shown, on the original Game Boy to a second copy in WRAM.
+If the next screen asked for is that one, it is only shown, or copied. The
+keys are read in the vertical blank interrupt and queued, so no press is
+lost while a page is drawn; drawing ahead stops for any key but Down.
+
+A page turn takes about 3 frames (0.05 seconds) on a Game Boy Color and 4
+on the original Game Boy when it was drawn ahead; otherwise, as after Up or
+when keys come faster than pages can be drawn ahead, a full page of text
+takes about 9 frames (0.15 seconds) on a Game Boy Color and 15 (0.25
+seconds) on the original Game Boy. Of that, drawing the glyphs is about
+half.
 
 `tools/gb-shot` runs a ROM in an emulator (mizu-core), presses buttons and
 saves the screen, for checking the reader without an emulator window:
 
 ```sh
 cd tools/gb-shot && cargo run --release -- book.gb 'shot-#.png' --keys 'a/down/right,down'
+cd tools/gb-shot && cargo run --release -- book.gb out.png --keys a,down --time down
 ```
+
+The second prints how many frames a page turn takes: from pressing Down to
+the last frame that changed the screen.
 
 ## Not yet
 
 - Bookmarks and a settings screen, as in the GBA reader.
-- Faster drawing, and on the Game Boy Color, copying with HDMA into a
-  second VRAM bank so a new page appears all at once.
+- Faster drawing when the page wasn't drawn ahead: lines are decoded and
+  glyphs set up one at a time.
 - Comparing with Makebook's GB reader (its scroll-bar languages, header
   0x150, aren't used yet).
