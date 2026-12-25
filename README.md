@@ -7,7 +7,8 @@ can go further.
 
 This is an independent project. It does not contain or redistribute any part
 of the original Makebook (program, reader engines, fonts or tables). It has
-a GBA reader engine of its own, freely licensed like the rest.
+a GBA reader engine of its own, freely licensed like the rest, and comes
+with free fonts, so GBA books need nothing from Makebook.
 
 ## Status
 
@@ -23,6 +24,13 @@ Early work. What works today:
   difference: Makebook sometimes writes a compressed block the reader
   can't decode, which shows as garbled text. We store such a block
   uncompressed instead.
+- Free fonts built in ([crates/makebook/fonts](crates/makebook/fonts)):
+  Ark Pixel 10px and 12px (proportional, Latin, Greek, Cyrillic, kana) and
+  GNU Unifont (almost every script), all under the SIL Open Font License.
+  With no `--font`, a GBA book uses Ark Pixel 10px, with Unifont for
+  characters it lacks, or Unifont throughout for text mostly in Chinese,
+  Japanese or Korean. `--font ark-pixel-12` gives larger text.
+  `font import` makes a Makebook font from any BDF bitmap font.
 - A GBA reader of its own (early; see [docs/reader.md](docs/reader.md)):
   books are built on it unless `--template` gives Makebook's. It reads
   text, links, chapters, volumes and pictures, has bookmarks and settings,
@@ -72,8 +80,8 @@ Planned:
 
 1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-2. Finish the GBA reader (music), then a GB reader and
-   fonts of our own, so no original files are needed.
+2. Finish the GBA reader (music), then a GB reader and an 8-pixel font
+   for it, so GB books need no original files either.
 3. An option to convert songs without Makebook's MIDI bugs (tempo changes
    misread, System Exclusive skipped from the wrong place and its data bytes
    read as delays, 32-bit overflow on
@@ -86,9 +94,12 @@ Planned:
 ## Usage
 
 ```sh
-# On this project's reader, with two splash screens shown for 3 seconds each:
-cargo run --release -- book build mybook.txt --font Font_12.gbf \
+# On this project's reader, in its built-in fonts, with two splash screens
+# shown for 3 seconds each:
+cargo run --release -- book build mybook.txt \
     --title "My Book" --author "by Me" --splash logo.png --splash cover.png --splash-seconds 3
+# Larger text:
+cargo run --release -- book build mybook.txt --font ark-pixel-12 --fallback-font unifont ...
 # What the reader shows after pressing A twice and Down three times:
 cargo run --release -- book preview mybook.gba page.png --keys "a,a,down*3"
 # On Makebook's reader engines:
@@ -112,6 +123,9 @@ cargo run -- book text mybook.gba
 cargo run -- font info Font_12.gbf
 cargo run -- font show Font_12.gbf "Hello"
 cargo run -- font convert old.gbf new.gbf
+# A font from a BDF bitmap font, moved up a row past an empty one:
+cargo run -- font import pixel.bdf pixel.gbf --ascent 10
+cargo run -- font show unifont "שלום"
 ```
 
 ## Testing against the original

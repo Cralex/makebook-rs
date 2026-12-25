@@ -197,6 +197,7 @@ dependencies = [
  "encoding_rs",
  "jpeg-decoder",
  "makebook-reader-core",
+ "miniz_oxide 0.8.9",
  "png",
  "thiserror",
 ]

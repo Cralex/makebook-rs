@@ -89,4 +89,3 @@ these additions:
 
 - Music: songs are left out of books built on this reader, with a warning.
 - The GB reader.
-- Fonts of its own: books still need a font, such as one from Makebook.

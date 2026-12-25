@@ -159,6 +159,15 @@ impl Font {
         }
     }
 
+    /// Empty the glyphs of the characters in `range` (code points).
+    pub fn clear(&mut self, range: std::ops::RangeInclusive<u32>) {
+        for c in range {
+            if let Some(g) = self.glyphs.get_mut(c as usize) {
+                *g = Glyph::default();
+            }
+        }
+    }
+
     /// Parse a v0 or v1 `.gbf` file.
     pub fn parse(data: &[u8]) -> Result<Self, Error> {
         if data.len() < HEADER_LEN || &data[..6] != SIGNATURE {
