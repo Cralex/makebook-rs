@@ -1,0 +1,51 @@
+~mc{ode.mid}A demonstration of the music in the makebook GBA reader.
+
+The cover played Ode to Joy once. This page has no background music, so the cover's song plays on until it ends.
+
+Press R for the cursor, then A on a link to play its song. A again stops it; B leaves the cursor.
+
+~p{tour.mid}Play the instrument tour~/p: a phrase in each of the 16 instrument families, then each drum.
+
+~p{ode.mid}Play Ode to Joy once~/p
+
+Select opens the settings, where Music sets the loudness or turns it off.
+
+Turn the page to the background music.
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+~mt{ode.mid}From here on, Ode to Joy plays over and over as background music.
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+~p{tour.mid}The tour, over the background~/p: when it ends, the background starts again.
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. Some text to turn pages through. The background music keeps playing as you read, and starts again from the top when it ends. 
+
+~mt{}From here on there is no music. Turn back a page and the background music starts again.
+
+Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. 
+
+Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. 
+
+Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. Quiet pages. 
+
+The end.

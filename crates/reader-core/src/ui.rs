@@ -733,7 +733,14 @@ impl<'a> Reader<'a> {
             self.dirty = true;
         }
         if act & key::B != 0 {
-            self.back();
+            if self.history_len == 0 && self.cursor_mode {
+                // Nothing to go back to (as after a play link): leave
+                // cursor mode instead.
+                self.cursor_mode = false;
+                self.dirty = true;
+            } else {
+                self.back();
+            }
         }
         if self.cursor_mode {
             if act & (key::DOWN | key::RIGHT) != 0 {

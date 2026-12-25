@@ -12,7 +12,7 @@ yet" below for what is still to come.
 | Up, Down | back or forward by the scroll setting | previous or next link |
 | Left, Right | change the scroll setting: Line, Page, Chap, Vol | previous or next link |
 | A | | follow the link |
-| B | go back from a link | go back from a link |
+| B | go back from a link | go back from a link, or if there is none, cursor mode off |
 | L | info bars on and off | |
 | R | cursor mode on and off | cursor mode off |
 | Start | bookmarks | bookmarks |

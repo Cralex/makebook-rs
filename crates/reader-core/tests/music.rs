@@ -178,7 +178,13 @@ fn the_reader_cues_the_books_songs() {
     assert_eq!((link.song, link.looping), (Some(1), false));
     press(&mut r, key::A);
     assert_eq!(r.cue().song, None);
-    press(&mut r, key::R);
+    // B leaves cursor mode, as there is nothing to go back to: Down then
+    // turns the page.
+    press(&mut r, key::B);
+    let state = r.state();
+    press(&mut r, key::DOWN);
+    assert_ne!(r.state()[8..12], state[8..12]);
+    press(&mut r, key::UP);
 
     // Background music from line 100, looping.
     for _ in 0..12 {
