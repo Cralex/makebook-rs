@@ -10,6 +10,7 @@ pub mod book;
 pub mod decompress;
 pub mod draw;
 pub mod lz77;
+pub mod music;
 pub mod text;
 pub mod ui;
 

@@ -143,7 +143,29 @@ enum MarkRow {
 }
 
 /// The settings screen's rows.
-const SETTINGS: [&[u8]; 4] = [b"Colours", b"Info bars", b"Scroll by", b"Opening screens"];
+/// The last, music, is only in books with songs.
+const SETTINGS: [&[u8]; 5] = [b"Colours", b"Info bars", b"Scroll by", b"Opening screens", b"Music"];
+/// Music volume settings; the player's loudness is the index.
+const VOLUMES: [&[u8]; 4] = [b"Loud", b"Normal", b"Quiet", b"Off"];
+const VOLUME_OFF: u8 = 3;
+
+/// What the music should be doing: the GBA shell starts `song` (or stops
+/// the music) whenever `serial` changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cue {
+    pub song: Option<u32>,
+    pub looping: bool,
+    pub serial: u32,
+}
+
+/// How far the music has followed the book's opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MusicPart {
+    Start,
+    Splash,
+    Cover,
+    Text,
+}
 
 /// Links visible on screen, for the cursor: (screen line, span).
 const MAX_LINKS: usize = 32;
@@ -190,6 +212,16 @@ pub struct Reader<'a> {
     /// A message for the bottom bar of a list, until the next key.
     note: Option<&'static [u8]>,
     dirty: bool,
+    cue: Cue,
+    /// Index into [`VOLUMES`].
+    volume: u8,
+    music_part: MusicPart,
+    /// The `~mt` music in force (see [`Book::text_song`]), and the top
+    /// line it was found for.
+    background: Option<Option<u32>>,
+    music_top: u32,
+    /// The song a link is playing.
+    link_song: Option<u32>,
 }
 
 impl<'a> Reader<'a> {
@@ -219,6 +251,12 @@ impl<'a> Reader<'a> {
             sel_top: 0,
             note: None,
             dirty: true,
+            cue: Cue { song: None, looping: false, serial: 0 },
+            volume: 1,
+            music_part: MusicPart::Start,
+            background: None,
+            music_top: 0,
+            link_song: None,
         }
     }
 
@@ -233,6 +271,7 @@ impl<'a> Reader<'a> {
         s[14] = u8::from(self.bars);
         s[15] = u8::from(self.skip_opening);
         s[16] = self.bookmark_count as u8;
+        s[17] = self.volume + 1;
         for (i, b) in self.bookmarks[..self.bookmark_count].iter().enumerate() {
             let at = 32 + BOOKMARK_LEN * i;
             s[at..at + 4].copy_from_slice(&b.line.to_le_bytes());
@@ -259,6 +298,9 @@ impl<'a> Reader<'a> {
         self.bars = s[14] != 0;
         if version >= 2 {
             self.skip_opening = s[15] != 0;
+            if let Some(v) = s[17].checked_sub(1).filter(|&v| v <= VOLUME_OFF) {
+                self.volume = v;
+            }
             self.bookmark_count = 0;
             for i in 0..usize::from(s[16]).min(MAX_BOOKMARKS) {
                 let r = &s[32 + BOOKMARK_LEN * i..32 + BOOKMARK_LEN * (i + 1)];
@@ -358,7 +400,8 @@ impl<'a> Reader<'a> {
     fn follow(&mut self) {
         let Some(&(_, span)) = self.links[..self.link_count].get(self.cursor) else { return };
         if span.song {
-            return; // Music isn't played yet.
+            self.play_link(span.n);
+            return;
         }
         if let Some(target) = self.book.link_target(span.n) {
             self.jump(target);
@@ -434,7 +477,93 @@ impl<'a> Reader<'a> {
             Screen::Bookmarks => self.bookmarks_keys(act),
             Screen::Settings => self.settings_keys(act),
         }
+        self.follow_music();
         core::mem::take(&mut self.dirty)
+    }
+
+    /// What the music should be doing now.
+    pub fn cue(&self) -> Cue {
+        if self.volume == VOLUME_OFF {
+            Cue { song: None, ..self.cue }
+        } else {
+            self.cue
+        }
+    }
+
+    /// The player's loudness: 0 loud, 1 normal, 2 quiet.
+    pub fn volume(&self) -> u8 {
+        self.volume.min(2)
+    }
+
+    /// Tells the reader that the song it cued, not looping, has ended.
+    pub fn song_ended(&mut self) {
+        if self.link_song.take().is_some() {
+            self.resume_background();
+        } else {
+            self.cue.song = None;
+        }
+    }
+
+    fn set_cue(&mut self, song: Option<u32>, looping: bool) {
+        self.cue = Cue { song, looping, serial: self.cue.serial.wrapping_add(1) };
+    }
+
+    fn resume_background(&mut self) {
+        match self.background {
+            Some(Some(song)) => self.set_cue(Some(song), true),
+            _ => self.set_cue(None, false),
+        }
+    }
+
+    /// Splash and cover songs as those screens open, then the `~mt` music
+    /// for the top line. An opening song plays on into the text until the
+    /// text has music of its own.
+    fn follow_music(&mut self) {
+        match self.screen {
+            Screen::Splash(_) if self.music_part < MusicPart::Splash => {
+                self.music_part = MusicPart::Splash;
+                if let Some(song) = self.book.splash_song() {
+                    self.set_cue(Some(song), false);
+                }
+            }
+            Screen::Cover if self.music_part < MusicPart::Cover => {
+                self.music_part = MusicPart::Cover;
+                if let Some(song) = self.book.cover_song() {
+                    self.set_cue(Some(song), false);
+                }
+            }
+            Screen::Reading | Screen::Bookmarks | Screen::Settings => {
+                let first = self.music_part < MusicPart::Text;
+                if !first && self.top == self.music_top {
+                    return;
+                }
+                self.music_part = MusicPart::Text;
+                self.music_top = self.top;
+                let background = self.book.text_song(self.top);
+                let changed = if first { background.is_some() } else { background != self.background };
+                self.background = background;
+                if changed && self.link_song.is_none() {
+                    self.resume_background();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A link that plays a song: plays it once, or stops it if it is
+    /// playing.
+    fn play_link(&mut self, song: u32) {
+        if self.link_song == Some(song) && self.cue.song == Some(song) {
+            self.link_song = None;
+            self.resume_background();
+        } else if self.book.song(song).is_some() {
+            self.link_song = Some(song);
+            self.set_cue(Some(song), false);
+        }
+    }
+
+    fn settings_rows(&self) -> usize {
+        SETTINGS.len() - usize::from(self.book.song_count() == 0)
     }
 
     fn open(&mut self, screen: Screen) {
@@ -538,7 +667,7 @@ impl<'a> Reader<'a> {
             self.close();
             return;
         }
-        self.choose(act, SETTINGS.len());
+        self.choose(act, self.settings_rows());
         if act & (key::RIGHT | key::A) != 0 {
             self.change_setting(true);
         }
@@ -558,7 +687,16 @@ impl<'a> Reader<'a> {
                 self.go(self.top);
             }
             2 => self.change_mode(forward),
-            _ => self.skip_opening = !self.skip_opening,
+            3 => self.skip_opening = !self.skip_opening,
+            _ => {
+                let n = VOLUMES.len() as u8;
+                let was_off = self.volume == VOLUME_OFF;
+                self.volume = (self.volume + if forward { 1 } else { n - 1 }) % n;
+                if was_off != (self.volume == VOLUME_OFF) {
+                    // Stop, or start again what was cued.
+                    self.cue.serial = self.cue.serial.wrapping_add(1);
+                }
+            }
         }
         self.dirty = true;
     }
@@ -569,8 +707,9 @@ impl<'a> Reader<'a> {
             1 if self.bars => b"Shown",
             1 => b"Hidden",
             2 => self.scroll.name(),
-            _ if self.skip_opening => b"Skip",
-            _ => b"Show",
+            3 if self.skip_opening => b"Skip",
+            3 => b"Show",
+            _ => VOLUMES[usize::from(self.volume.min(VOLUME_OFF))],
         }
     }
 
@@ -825,7 +964,7 @@ impl Reader<'_> {
         self.draw_bar(f, 0, b"Settings", b"", &s);
         f.fill(0, bh, SCREEN_W, SCREEN_H - 2 * bh, s.paper);
         let row_h = lh.min(16) + 6;
-        for (i, label) in SETTINGS.iter().enumerate() {
+        for (i, label) in SETTINGS[..self.settings_rows()].iter().enumerate() {
             let y = bh + 4 + i as i32 * row_h;
             let sc = if i == self.sel { highlight(&s) } else { s };
             f.fill(0, y, SCREEN_W, row_h, sc.paper);

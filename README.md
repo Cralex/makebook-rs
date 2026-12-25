@@ -33,12 +33,14 @@ Early work. What works today:
   `font import` makes a Makebook font from any BDF bitmap font.
 - A GBA reader of its own (early; see [docs/reader.md](docs/reader.md)):
   books are built on it unless `--template` gives Makebook's. It reads
-  text, links, chapters, volumes and pictures, has bookmarks and settings,
-  and shows splash screens of your own (`--splash`), which Makebook can't.
-  No music yet.
+  text, links, chapters, volumes and pictures, plays music, has bookmarks
+  and settings, and shows splash screens of your own (`--splash`), which
+  Makebook can't.
 - Songs: MIDI files converted as Makebook converts them, for play links
   (`~p`) and splash, cover and background music (`~ms`, `~mc`, `~mt`).
-  Books with songs also need `midiinst.dat` from your copy of Makebook.
+  This project's reader plays them with instruments of its own; books on
+  Makebook's template also need `midiinst.dat` from your copy of Makebook.
+  `song render` plays a MIDI file as the reader would, into a WAV file.
 - Building GB books from text, with `book.gb` from Makebook 4.92b: the same
   layout, chapters and volumes, and 1-bit BMP pictures. GB books have no
   links or songs. Books rebuild byte for byte the same as Makebook's, apart
@@ -80,8 +82,8 @@ Planned:
 
 1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-2. Finish the GBA reader (music), then a GB reader and an 8-pixel font
-   for it, so GB books need no original files either.
+2. A GB reader and an 8-pixel font for it, so GB books need no original
+   files either.
 3. An option to convert songs without Makebook's MIDI bugs (tempo changes
    misread, System Exclusive skipped from the wrong place and its data bytes
    read as delays, 32-bit overflow on

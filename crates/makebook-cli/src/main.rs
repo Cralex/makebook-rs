@@ -19,6 +19,25 @@ enum Command {
     /// Make and inspect book ROMs
     #[command(subcommand)]
     Book(BookCommand),
+    /// Hear songs as this project's GBA reader plays them
+    #[command(subcommand)]
+    Song(SongCommand),
+}
+
+#[derive(Subcommand)]
+enum SongCommand {
+    /// Convert a MIDI file as for a book and play it with the GBA reader's
+    /// player, into a WAV file (8-bit mono at 18,157 Hz, as on the GBA)
+    Render {
+        input: PathBuf,
+        output: PathBuf,
+        /// Loudness, as the reader's Music setting: loud, normal or quiet
+        #[arg(long, default_value = "normal")]
+        volume: String,
+        /// Stop after this many seconds
+        #[arg(long, default_value_t = 600)]
+        seconds: u32,
+    },
 }
 
 #[derive(Subcommand)]
@@ -82,8 +101,9 @@ struct BuildArgs {
     /// characters it lacks. GB books need an 8-pixel font of yours]
     #[arg(long)]
     font: Option<PathBuf>,
-    /// Instrument file for GBA books with songs (midiinst.dat from
-    /// Makebook 4.92b) [default: midiinst.dat beside the template, if there]
+    /// Instrument file for GBA books with songs on Makebook's template
+    /// (midiinst.dat from Makebook 4.92b; not needed for the built-in
+    /// reader) [default: midiinst.dat beside the template, if there]
     #[arg(long)]
     instruments: Option<PathBuf>,
     /// Title shown by the reader (a GB book's first row) [default: the
@@ -307,6 +327,60 @@ fn preview(book: &[u8], output: &std::path::Path, keys: &str, scale: u32) -> Res
     Ok(())
 }
 
+/// Play a MIDI file through the reader's player into a WAV file.
+fn render_song(input: &std::path::Path, output: &std::path::Path, volume: &str, seconds: u32) -> Result<()> {
+    use makebook_reader_core::music::{Player, RATE, SAMPLES};
+    let level = match volume {
+        "loud" => 0,
+        "normal" => 1,
+        "quiet" => 2,
+        _ => anyhow::bail!("--volume is loud, normal or quiet"),
+    };
+    let file = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
+    let song = makebook::midi::convert(&file).with_context(|| format!("converting {}", input.display()))?;
+    let mut player = Player::new();
+    player.set_volume(level);
+    player.play(&song.midi, song.percussion, false);
+    let mut pcm = Vec::new();
+    let mut frame = [0i8; SAMPLES];
+    let (mut clipped, mut peak) = (0usize, 0i32);
+    for _ in 0..seconds * 60 {
+        player.frame();
+        player.mix(&mut frame);
+        for &s in &frame {
+            peak = peak.max(i32::from(s).abs());
+            clipped += usize::from(s == 127 || s == -128);
+            pcm.push((s as u8) ^ 0x80);
+        }
+        if !player.playing() && frame.iter().all(|&s| s == 0) {
+            break;
+        }
+    }
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend(b"RIFF");
+    wav.extend((36 + pcm.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes()); // PCM
+    wav.extend(1u16.to_le_bytes()); // mono
+    wav.extend(RATE.to_le_bytes());
+    wav.extend(RATE.to_le_bytes()); // bytes a second
+    wav.extend(1u16.to_le_bytes()); // bytes a sample
+    wav.extend(8u16.to_le_bytes()); // bits a sample
+    wav.extend(b"data");
+    wav.extend((pcm.len() as u32).to_le_bytes());
+    wav.extend(&pcm);
+    std::fs::write(output, wav).with_context(|| format!("writing {}", output.display()))?;
+    println!(
+        "{}: {:.1} s, percussion channel {}, peak {peak} of 127, {:.2}% of samples clipped",
+        output.display(),
+        pcm.len() as f64 / f64::from(RATE),
+        song.percussion + 1,
+        clipped as f64 * 100.0 / pcm.len().max(1) as f64
+    );
+    Ok(())
+}
+
 fn is_gb(rom: &[u8]) -> bool {
     rom.get(0x104..0x108) == Some(&[0xCE, 0xED, 0x66, 0x66])
 }
@@ -515,6 +589,9 @@ fn main() -> Result<()> {
                     built.rom.len(),
                     built.glyphs.len()
                 );
+        }
+        Command::Song(SongCommand::Render { input, output, volume, seconds }) => {
+            render_song(&input, &output, &volume, seconds)?;
         }
         Command::Book(BookCommand::Text { file }) => {
             let rom = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;

@@ -24,6 +24,10 @@ pub mod field {
     pub const PICTURES: usize = 0x5C;
     pub const PICTURE_COUNT: usize = 0x60;
     pub const LINKS: usize = 0x64;
+    pub const SONG_OFFSETS: usize = 0x7C;
+    pub const SONGS: usize = 0x80;
+    pub const SONG_COUNT: usize = 0x84;
+    pub const MUSIC: usize = 0x90;
     /// This project's reader: the `~i` line + 1, or 0.
     pub const INDEX: usize = 0x98;
 }
@@ -269,6 +273,60 @@ impl<'a> Book<'a> {
         let b = t.get(4 * n as usize..4 * n as usize + 4)?;
         let line = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         (line < self.line_count()).then_some(line)
+    }
+
+    pub fn song_count(&self) -> u32 {
+        self.field(field::SONG_COUNT)
+    }
+
+    /// Song `n`: its percussion channel and its MIDI file (which runs on
+    /// to the end of the ROM; the file says how long it is).
+    pub fn song(&self, n: u32) -> Option<(u8, &'a [u8])> {
+        if n >= self.song_count() {
+            return None;
+        }
+        let b = self.at(field::SONG_OFFSETS).get(4 * n as usize..4 * n as usize + 4)?;
+        let off = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+        let song = self.at(field::SONGS).get(off..)?;
+        Some((*song.first()?, &song[1..]))
+    }
+
+    /// Music record `i` (see "+0x90" in `docs/formats.md`): line and song,
+    /// or None if it is all `FF`.
+    fn music_record(&self, i: usize) -> Option<(u32, u32)> {
+        let r = self.at(field::MUSIC).get(12 * i..12 * i + 12)?;
+        let word = |at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+        (r.iter().any(|&b| b != 0xFF)).then(|| (word(0), word(8)))
+    }
+
+    /// A song number from a record, if the book has it.
+    fn known_song(&self, song: u32) -> Option<u32> {
+        (song < self.song_count()).then_some(song)
+    }
+
+    /// The song for the splash screens (`~ms`).
+    pub fn splash_song(&self) -> Option<u32> {
+        self.music_record(0).and_then(|(_, s)| self.known_song(s))
+    }
+
+    /// The song for the cover (`~mc`).
+    pub fn cover_song(&self) -> Option<u32> {
+        self.music_record(1).and_then(|(_, s)| self.known_song(s))
+    }
+
+    /// The background music at `line` (`~mt`): None if no `~mt` comes
+    /// before it, Some(None) if the last one stops the music.
+    pub fn text_song(&self, line: u32) -> Option<Option<u32>> {
+        let mut song = None;
+        let mut i = 2;
+        while let Some((at, s)) = self.music_record(i) {
+            if at > line {
+                break;
+            }
+            song = Some(self.known_song(s));
+            i += 1;
+        }
+        song
     }
 }
 

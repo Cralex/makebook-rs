@@ -2,7 +2,8 @@
 
 This project's own reader for GBA books, freely licensed like the rest of
 it. Books are built on it unless Makebook's `book.gba` is given with
-`--template`. It is early work: see "Not yet" below.
+`--template`. It reads everything a Makebook 4.92 book can hold; see "Not
+yet" below for what is still to come.
 
 ## Using it
 
@@ -29,9 +30,19 @@ you are. A goes to a bookmark (B in the text then comes
 back), Select deletes it, and B or Start closes the list.
 
 **Settings** (Select): colour scheme (ink, white on black, sepia, night),
-info bars, the scroll setting, and whether to show the opening screens
-(splash screens and cover) or go straight to the text. Up and Down choose,
+info bars, the scroll setting, whether to show the opening screens
+(splash screens and cover) or go straight to the text, and in books with
+songs the music's loudness (loud, normal, quiet or off). Up and Down choose,
 Left and Right (or A) change, and B or Select closes.
+
+**Music.** The splash screens' song (`~ms`) starts with the first splash
+screen and the cover's (`~mc`) with the cover; each plays once, on into
+the text until the text has music of its own. Background music (`~mt`)
+follows the top line on screen: the last `~mt` at or before it plays, over
+and over, until a later one changes it or `~mt{}` stops it. Turning pages
+within it doesn't start it again. A play link (`~p`) plays its song once
+over the background, which starts again when it ends; following the link
+again while its song plays stops it.
 
 The reader saves the position, bookmarks and settings in the cartridge's
 SRAM about 1.5 seconds after they change, and takes them back when the same
@@ -39,6 +50,28 @@ book starts again. The save is 992 bytes at the start of SRAM: `MBR2`, a
 hash of the book's line count and title, the top line, the settings, and
 the bookmarks (each its line and the first 43 bytes of its text). Saves
 from the first version (`MBR1`, 16 bytes) still load.
+
+## The music player
+
+Like Makebook's reader (as its author described it), the player steps
+through a song once a frame, 60 times a second (the builder has retimed
+the song to a tick a frame), and has 8 voices: when all are busy, a new
+note takes the place of a fading one, or else of the oldest. It mixes them
+at 18,157 Hz, 304 samples a frame, into direct sound channel A. The mixing
+is done in the vertical blank interrupt, so the music keeps time while a
+page or picture is drawn, and runs as ARM code from internal RAM.
+
+The instruments are its own rather than Makebook's samples: one for each
+family of 8 General MIDI programs (piano, chromatic percussion, organ,
+guitar, bass, strings, ensemble, brass, reed, pipe, synth lead, synth pad,
+synth effects, ethnic, percussive and sound effects), each a single-cycle
+wave made from a few harmonics and a loudness envelope. Drums are a
+falling sine (bass drums and toms), noise of different lengths (snares,
+hi-hats, cymbals) or a square wave (cowbell). Channel volume, pitch bend
+and the pitch-bend range are followed; other controllers are ignored.
+The waves are computed when the reader is built
+(`crates/reader-core/build.rs`), and `makebook song render` plays a MIDI
+file through the same code into a WAV file.
 
 ## Code
 
@@ -84,8 +117,14 @@ these additions:
   are drawn at the pen without moving it. Right-to-left lines are stored
   reversed, so a point comes before its letter. (Still to compare with
   Makebook's reader.)
+- **Songs** are stored as in Makebook's books (+0x7C to +0x84, and the
+  +0x90 music records), but without Makebook's instrument table and
+  samples: +0x88 and +0x8C are 0.
+- **The save** has one more setting: byte 17 is the music volume + 1 (0 in
+  saves from before music, read as normal).
 
 ## Not yet
 
-- Music: songs are left out of books built on this reader, with a warning.
 - The GB reader.
+- Comparing the music with Makebook's reader: how its songs end, loop and
+  give way to each other is this reader's own choice.

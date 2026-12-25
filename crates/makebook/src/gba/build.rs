@@ -72,7 +72,8 @@ pub struct Options {
     /// Folder that picture and song paths in the text are relative to.
     pub base_dir: PathBuf,
     /// Makebook's `midiinst.dat` (instrument table and samples), added to
-    /// books with songs.
+    /// books with songs on Makebook's template. This project's reader
+    /// doesn't need it.
     pub instruments: Option<Vec<u8>>,
     /// How the text is laid out. Makebook takes it from the code page
     /// chosen when opening the text ([`Writing::from_code_page`]);
@@ -1254,10 +1255,6 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
                 p.record = record;
             }
         }
-        if !layout.songs.is_empty() {
-            layout.warnings.push("this project's reader doesn't play music yet; the songs are left out".into());
-            layout.songs.clear();
-        }
     }
     let lines = layout.lines.clone();
     // The title and author are encoded like text (`80 nn` for characters
@@ -1406,7 +1403,8 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     }
     align4(&mut rom, 0);
     put(&mut rom, 0x84, layout.songs.len() as u32);
-    if layout.songs.is_empty() {
+    if layout.songs.is_empty() || ours {
+        // This project's reader has instruments of its own.
         put(&mut rom, 0x88, 0);
         put(&mut rom, 0x8C, 0);
     } else {
