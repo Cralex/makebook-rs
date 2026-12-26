@@ -85,6 +85,7 @@ DEF H_TEXT_BANK EQU $0153
 DEF H_GLYPH_BANK EQU $0155
 DEF H_LINES EQU $015C
 DEF H_CHECKSUM EQU $014E
+DEF H_INDEX EQU $0170         ; ours: the index line (`~i`) + 1, or 0
 
 DEF RECORD_LEN EQU 14       ; a sector record
 DEF REC_OFFSET EQU 2
@@ -96,6 +97,23 @@ DEF FLAG_VOLUME EQU $40
 
 DEF SCREEN_COVER EQU 0
 DEF SCREEN_TEXT EQU 1
+DEF SCREEN_MARKS EQU 2        ; the bookmarks list (Start)
+DEF SCREEN_SETTINGS EQU 3     ; Select
+
+DEF ROW_BACK EQU 0            ; rows of the bookmarks list
+DEF ROW_INDEX EQU 1
+DEF ROW_ADD EQU 2
+DEF ROW_MARK EQU 3
+DEF SETTINGS_ROWS EQU 4
+
+; Bookmarks are kept in the cartridge RAM, after the state: a count, then
+; MAX_MARKS records of the line (4 bytes), its percent, and the start of
+; its text (a length and up to MARK_SNIPPET bytes).
+DEF MAX_MARKS EQU 20
+DEF MARK_LEN EQU 32
+DEF MARK_SNIPPET EQU MARK_LEN - 6
+DEF SAVE_COUNT EQU SAVE_RAM + 16
+DEF SAVE_MARKS EQU SAVE_RAM + 32
 
 DEF MODE_LINE EQU 0
 DEF MODE_PAGE EQU 1
@@ -124,7 +142,8 @@ SECTION "entry", ROM0[$0100]
     ds $0150 - @, 0         ; the cartridge header (rgbfix, the builder)
     ds 16, 0                ; the book's fields (the builder)
 Marker:                     ; at $0160: tells the builder this is ours
-    db "makebook-rs gb 1"
+    db "makebook-rs gb 2"
+    ds 16, 0                ; fields of ours (the builder): H_INDEX
 
 ; ---- Interrupts
 
@@ -251,11 +270,14 @@ Start:
     call LoadHeader
     call ScanGlyphs
     call ScanMarks
+    ld a, $FF
+    ld [wClip], a
+    call LoadIndex
     call LoadState
     call Layout
     call ApplyScheme
 
-    ld a, SCREEN_COVER
+    ld a, [wSkipCover]      ; SCREEN_COVER, or straight to the text
     ld [wScreen], a
     call Render
     call Present            ; the LCD is off: no waiting
@@ -287,6 +309,8 @@ MainLoop:
     ld a, [wDirty]
     and a
     jr z, .drawn
+    cp 2
+    jr z, .moved
     xor a
     ld [wDirty], a
     call ShowReady
@@ -297,6 +321,12 @@ MainLoop:
     call MaybeSave
     call Prepare
     jr MainLoop
+.moved:                     ; a list's highlight moved, nothing else
+    xor a
+    ld [wDirty], a
+    call MoveHighlight
+    call Present
+    jr .drawn
 
 ; TakeKey: wPressed = the next presses from the queue, or 0 (and z).
 TakeKey:
@@ -336,6 +366,9 @@ TakeKey:
 ; cover) ahead, for ShowReady: on a Game Boy Color on the screen not shown,
 ; on the original Game Boy in wReadyBuffer.
 Prepare:
+    ld a, [wScreen]         ; not for the lists
+    cp SCREEN_MARKS
+    ret nc
     ldh a, [hReady]
     and a
     ret nz
@@ -1246,13 +1279,25 @@ HandleKeys:
     ld b, a
     ld a, [wScreen]
     cp SCREEN_COVER
-    jr nz, .text
+    jr nz, .notcover
     ld a, SCREEN_TEXT
     ld [wScreen], a
     jp SetDirty
-.text:
+.notcover:
+    cp SCREEN_MARKS
+    jp z, MarksKeys
+    cp SCREEN_SETTINGS
+    jp z, SettingsKeys
     ld a, b
     ld [wKeys], a
+    bit KEY_START, a
+    ld a, SCREEN_MARKS
+    jp nz, OpenMenu
+    ld a, [wKeys]
+    bit KEY_SELECT, a
+    ld a, SCREEN_SETTINGS
+    jp nz, OpenMenu
+    ld a, [wKeys]
     bit KEY_DOWN, a
     jr z, .notdown
     ld a, 1
@@ -1381,6 +1426,10 @@ Render:
     ld a, [wScreen]
     cp SCREEN_COVER
     jp z, RenderCover
+    cp SCREEN_MARKS
+    jp z, RenderMarks
+    cp SCREEN_SETTINGS
+    jp z, RenderSettings
 
     ; Lines on screen: as many as fit, or to the end of the book.
     ld hl, wTmp32
@@ -1573,12 +1622,14 @@ ModeNames:
 ; Percent: a = how far through the book the bottom of the screen is.
 Percent:
     ld a, [wLinesOnScreen]
-    ld hl, wTmp32
+    ld hl, wPct
     call Byte32
-    ld hl, wTmp32
+    ld hl, wPct
     ld de, wTop
     call Add32
-    ld hl, wTmp32
+; PercentLine: a = line wPct × 100 / the line count, at most 100.
+PercentLine:
+    ld hl, wPct
     ld de, wTotal
     call Cmp32
     ld a, 100
@@ -1590,7 +1641,7 @@ Percent:
 .mul:
     push bc
     ld hl, wAcc
-    ld de, wTmp32
+    ld de, wPct
     call Add32
     pop bc
     dec c
@@ -1616,6 +1667,15 @@ Percent:
 
 ; WriteNumber: a (0-255) at hl as decimal and '%', ended by 0.
 WriteNumber:
+    call WriteDigits
+    ld a, '%'
+    ld [hl+], a
+    xor a
+    ld [hl], a
+    ret
+
+; WriteDigits: a (0-255) at hl as decimal, hl after it.
+WriteDigits:
     ld c, 0                 ; a digit has been written
     ld b, 100
     call .digit
@@ -1623,10 +1683,6 @@ WriteNumber:
     call .digit
     add '0'
     ld [hl+], a
-    ld a, '%'
-    ld [hl+], a
-    xor a
-    ld [hl], a
     ret
 .digit:
     ld d, '0'
@@ -1993,6 +2049,13 @@ DrawGlyph:
     cp SCREEN_W
     jp nc, .done
     ld b, a
+    ldh a, [hAdvance]       ; only if it ends by wClip
+    add b
+    ld c, a
+    ld a, [wClip]
+    cp c
+    jp c, .done
+    ld a, b
     and 7
     add a
     add HIGH(ShiftTables)
@@ -2473,10 +2536,996 @@ Dma:
     ldh [rHDMA5], a
     ret
 
+; ---- Bookmarks and settings
+
+; LoadIndex: the book's index line (`~i`), if it has one.
+LoadIndex:
+    ld hl, wIndex
+    ld de, H_INDEX
+    call Copy4
+    ld hl, wIndex
+    ld a, [hl+]
+    or [hl]
+    inc hl
+    or [hl]
+    inc hl
+    or [hl]
+    ret z
+    ld hl, wPct
+    ld a, 1
+    call Byte32
+    ld hl, wIndex
+    ld de, wPct
+    call Sub32
+    ld hl, wIndex
+    ld de, wTotal
+    call Cmp32
+    ret nc                  ; past the end
+    ld a, 1
+    ld [wHasIndex], a
+    ret
+
+; OpenMenu: show list a (SCREEN_MARKS or SCREEN_SETTINGS) from its top.
+OpenMenu:
+    ld [wScreen], a
+    xor a
+    ld [wSel], a
+    ld [wSelTop], a
+    ld [wNote], a
+    ld [wNote + 1], a
+    jp SetDirty
+
+CloseMenu:
+    ld a, SCREEN_TEXT
+    ld [wScreen], a
+    jp SetDirty
+
+; SetNote: show the message at hl in the bottom bar.
+SetNote:
+    ld a, l
+    ld [wNote], a
+    ld a, h
+    ld [wNote + 1], a
+    jp SetDirty
+
+; Choose: Up and Down (in wKeys) move wSel among wRowCount rows. Carry if
+; only the highlight need move; a note shown goes, redrawing the list.
+Choose:
+    ld a, [wSel]
+    ld [wOldSel], a
+    ld a, [wKeys]
+    ld b, a
+    and (1 << KEY_UP) | (1 << KEY_DOWN)
+    ret z
+    bit KEY_DOWN, b
+    jr z, .notdown
+    ld a, [wRowCount]
+    ld c, a
+    ld a, [wSel]
+    inc a
+    cp c
+    jr nc, .notdown
+    ld [wSel], a
+.notdown:
+    bit KEY_UP, b
+    jr z, .notup
+    ld a, [wSel]
+    and a
+    jr z, .notup
+    dec a
+    ld [wSel], a
+.notup:
+    ld a, [wNote]
+    ld c, a
+    ld a, [wNote + 1]
+    or c
+    jr z, .nonote
+    xor a
+    ld [wNote], a
+    ld [wNote + 1], a
+    call SetDirty
+    and a
+    ret
+.nonote:
+    ld a, [wOldSel]
+    ld c, a
+    ld a, [wSel]
+    cp c
+    ret z                   ; no carry: nothing moved
+    scf
+    ret
+
+; MenuLayout: the lists' bar height and how many rows of text fit
+; between their bars.
+MenuLayout:
+    ld a, [wLineHeight]
+    cp 17
+    jr c, .bar
+    ld a, 16
+.bar:
+    add 2
+    ld [wMenuBar], a
+    add a
+    add 2                   ; a gap below the top bar
+    ld b, a
+    ld a, SCREEN_H
+    sub b
+    ld b, a
+    ld a, [wLineHeight]
+    ld c, a
+    ld d, 0
+.div:
+    ld a, b
+    sub c
+    jr c, .divided
+    ld b, a
+    inc d
+    jr .div
+.divided:
+    ld a, d
+    and a
+    jr nz, .some
+    inc a
+.some:
+    ld [wRowsShown], a
+    ret
+
+; ScrollToSel: keep the chosen row among those shown, and no empty rows
+; below the last while there are rows above.
+ScrollToSel:
+    ld a, [wSel]
+    ld b, a
+    ld a, [wSelTop]
+    cp b
+    jr c, .below
+    jr z, .below
+    ld a, b                 ; above the first shown
+    ld [wSelTop], a
+    jr .fill
+.below:
+    ld c, a
+    ld a, [wRowsShown]
+    add c
+    ld c, a
+    ld a, b
+    cp c
+    jr c, .fill
+    inc a                   ; past the last: sel + 1 - rows
+    ld b, a
+    ld a, [wRowsShown]
+    ld c, a
+    ld a, b
+    sub c
+    ld [wSelTop], a
+.fill:
+    ld a, [wRowsShown]
+    ld c, a
+    ld a, [wRowCount]
+    sub c
+    jr nc, .max
+    xor a
+.max:
+    ld c, a
+    ld a, [wSelTop]
+    cp c
+    ret c
+    ld a, c
+    ld [wSelTop], a
+    ret
+
+; RowY: a = the top line of row a of those shown (below the bar and a
+; gap, a line height each). Keeps de.
+RowY:
+    ld b, a
+    inc b
+    ld a, [wLineHeight]
+    ld c, a
+    ld a, [wMenuBar]
+    add 2
+.mul:
+    dec b
+    ret z
+    add c
+    jr .mul
+
+; MoveHighlight: unmark row wOldSel and mark row wSel (both shown).
+MoveHighlight:
+    ld a, [wOldSel]
+    call InvertRow
+    ld a, [wSel]
+InvertRow:
+    ld b, a
+    ld a, [wSelTop]
+    ld c, a
+    ld a, b
+    sub c
+    call RowY
+    ld [wInvY], a
+    ld a, [wLineHeight]
+    ld [wInvH], a
+    xor a
+    ld [wInvX0], a
+    ld a, SCREEN_W
+    ld [wInvX1], a
+    jp Invert
+
+; MenuBar: a bar at line a, light on dark: the text at hl on the left and
+; at de (unless 0) on the right.
+MenuBar:
+    ld [wInvY], a
+    inc a
+    ld [wPenY], a
+    ld a, 3
+    ld [wPenX], a
+    push de
+    call DrawText
+    pop hl
+    ld a, h
+    or l
+    jr z, .invert
+    push hl
+    call TextWidth
+    ld b, a
+    ld a, SCREEN_W - 3
+    sub b
+    ld [wPenX], a
+    pop hl
+    call DrawText
+.invert:
+    ld a, [wMenuBar]
+    ld [wInvH], a
+    xor a
+    ld [wInvX0], a
+    ld a, SCREEN_W
+    ld [wInvX1], a
+    jp Invert
+
+; BottomBar: the bar at the bottom: the note if there is one, else the
+; text at hl.
+BottomBar:
+    ld a, [wNote]
+    ld e, a
+    ld a, [wNote + 1]
+    ld d, a
+    or e
+    jr z, .hint
+    ld h, d
+    ld l, e
+.hint:
+    ld a, [wMenuBar]
+    ld b, a
+    ld a, SCREEN_H
+    sub b
+    ld de, 0
+    jr MenuBar
+
+; AppendText: copy the text at de, with its 0, to hl.
+AppendText:
+    ld a, [de]
+    ld [hl+], a
+    inc de
+    and a
+    jr nz, AppendText
+    ret
+
+; Pick: hl = entry a of the table of addresses at hl.
+Pick:
+    add a
+    add l
+    ld l, a
+    adc h
+    sub l
+    ld h, a
+    ld a, [hl+]
+    ld h, [hl]
+    ld l, a
+    ret
+
+; -- The bookmarks list: "Go back" after a jump from it, "Go to the index"
+; if the book has one, "Add a bookmark here", then the bookmarks in order.
+
+; MarkRows: wFirstMark and wRowCount.
+MarkRows:
+    ld a, [wHasBack]
+    ld b, a
+    ld a, [wHasIndex]
+    add b
+    inc a
+    ld [wFirstMark], a
+    ld b, a
+    ld a, [wMarkCount]
+    add b
+    ld [wRowCount], a
+    ret
+
+; RowKind: a = what row a of the list is (ROW_...), c the bookmark.
+RowKind:
+    ld c, a
+    ld a, [wHasBack]
+    and a
+    jr z, .noback
+    ld a, c
+    and a
+    ld a, ROW_BACK
+    ret z
+    dec c
+.noback:
+    ld a, [wHasIndex]
+    and a
+    jr z, .noindex
+    ld a, c
+    and a
+    ld a, ROW_INDEX
+    ret z
+    dec c
+.noindex:
+    ld a, c
+    and a
+    ld a, ROW_ADD
+    ret z
+    dec c
+    ld a, ROW_MARK
+    ret
+
+; MarkAddress: hl = bookmark a's record in the cartridge RAM.
+MarkAddress:
+    ld l, a
+    ld h, 0
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    ld de, SAVE_MARKS
+    add hl, de
+    ret
+
+; ReadMark: wMark = bookmark a.
+ReadMark:
+    call MarkAddress
+    ld d, h
+    ld e, l
+    call RamOn
+    ld hl, wMark
+    ld bc, MARK_LEN
+    call Copy
+    jp RamOff
+
+MarksKeys:
+    ld a, b
+    ld [wKeys], a
+    and (1 << KEY_B) | (1 << KEY_START)
+    jp nz, CloseMenu
+    call MarkRows
+    call Choose
+    jr nc, .chosen
+    ; Only the highlight moves if both rows are bookmarks (the same hint)
+    ; and the new one is shown.
+    ld a, [wSel]
+    call RowKind
+    cp ROW_MARK
+    jr nz, .full
+    ld a, [wOldSel]
+    call RowKind
+    cp ROW_MARK
+    jr nz, .full
+    ld a, [wSelTop]
+    ld b, a
+    ld a, [wSel]
+    sub b
+    jr c, .full
+    ld b, a
+    ld a, [wRowsShown]
+    dec a
+    cp b
+    jr c, .full
+    ld a, [wDirty]
+    and a
+    jr nz, .chosen
+    ld a, 2
+    ld [wDirty], a
+    jr .chosen
+.full:
+    call SetDirty
+.chosen:
+    ld a, [wKeys]
+    bit KEY_A, a
+    jr z, .nota
+    ld a, [wSel]
+    call RowKind
+    cp ROW_ADD
+    jp z, AddMark
+    cp ROW_BACK
+    jr nz, .notback
+    ld hl, wTarget
+    ld de, wBackTop
+    call Copy4
+    xor a
+    ld [wHasBack], a
+    jr .jump
+.notback:
+    cp ROW_INDEX
+    jr nz, .mark
+    ld hl, wTarget
+    ld de, wIndex
+    call Copy4
+    jr .remember
+.mark:
+    ld a, c
+    call ReadMark
+    ld hl, wTarget
+    ld de, wMark
+    call Copy4
+.remember:
+    ld hl, wBackTop
+    ld de, wTop
+    call Copy4
+    ld a, 1
+    ld [wHasBack], a
+.jump:
+    call CloseMenu
+    jp GoTarget
+.nota:
+    bit KEY_SELECT, a
+    ret z
+    ld a, [wSel]
+    call RowKind
+    cp ROW_MARK
+    ret nz
+    ld a, c
+    jp DeleteMark
+
+; AddMark: a bookmark at the top line, in order (or the one there chosen).
+AddMark:
+    call SetDirty
+    xor a
+    ld [wRowMark], a
+.find:
+    ld a, [wRowMark]
+    ld b, a
+    ld a, [wMarkCount]
+    cp b
+    jr z, .insert
+    ld a, b
+    call ReadMark
+    ld hl, wMark
+    ld de, wTop
+    call Cmp32
+    jr z, .already
+    jr nc, .insert          ; the first after the top line
+    ld hl, wRowMark
+    inc [hl]
+    jr .find
+.already:
+    call .select
+    ld hl, NoteAlready
+    jp SetNote
+.insert:
+    ld a, [wMarkCount]
+    cp MAX_MARKS
+    jr c, .room
+    ld hl, NoteFull
+    jp SetNote
+.room:
+    ; The record: the line, its percent, the start of its text.
+    ld hl, wMark
+    ld de, wTop
+    call Copy4
+    ld hl, wPct
+    ld de, wTop
+    call Copy4
+    call PercentLine
+    ld [wMark + 4], a
+    ld hl, wTarget
+    ld de, wTop
+    call Copy4
+    call SeekLine
+    call NextLine
+    jr nc, .line
+    xor a
+    ld [wLine], a
+.line:
+    call Snippet
+    ; Those after it move up one, the last first.
+    ld a, [wRowMark]
+    ld b, a
+    ld a, [wMarkCount]
+    sub b
+    jr z, .write
+    ld l, a
+    ld h, 0
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    push hl                 ; bytes
+    ld a, [wMarkCount]
+    call MarkAddress
+    dec hl
+    ld d, h
+    ld e, l                 ; from the last byte
+    ld bc, MARK_LEN
+    add hl, bc              ; to a record on
+    pop bc
+    call RamOn
+    call CopyBack
+    call RamOff
+.write:
+    ld a, [wRowMark]
+    call MarkAddress
+    ld de, wMark
+    ld bc, MARK_LEN
+    call RamOn
+    call Copy
+    call RamOff
+    ld hl, wMarkCount
+    inc [hl]
+    call .select
+    call SaveState
+    ld hl, NoteAdded
+    jp SetNote
+.select:
+    call MarkRows
+    ld a, [wFirstMark]
+    ld b, a
+    ld a, [wRowMark]
+    add b
+    ld [wSel], a
+    ret
+
+; DeleteMark: delete bookmark a.
+DeleteMark:
+    ld [wRowMark], a
+    ld b, a
+    ld a, [wMarkCount]
+    dec a
+    sub b
+    jr z, .moved
+    ld l, a                 ; those after it move down one
+    ld h, 0
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    push hl                 ; bytes
+    ld a, [wRowMark]
+    inc a
+    call MarkAddress
+    push hl                 ; from
+    ld a, [wRowMark]
+    call MarkAddress
+    pop de
+    pop bc
+    call RamOn
+    call Copy
+    call RamOff
+.moved:
+    ld hl, wMarkCount
+    dec [hl]
+    call MarkRows
+    ld a, [wRowCount]
+    dec a
+    ld b, a
+    ld a, [wSel]
+    cp b
+    jr c, .sel
+    ld a, b
+    ld [wSel], a
+.sel:
+    call SaveState
+    ld hl, NoteDeleted
+    jp SetNote
+
+; CopyBack: bc bytes (not 0) from de to hl, from the last byte (at de and
+; hl) back.
+CopyBack:
+    ld a, [de]
+    ld [hl-], a
+    dec de
+    dec bc
+    ld a, b
+    or c
+    jr nz, CopyBack
+    ret
+
+; Snippet: the start of the line in wLine, whole tokens of it, into wMark.
+Snippet:
+    ld hl, wLine
+    ld a, [hl+]
+    ld b, a                 ; bytes of the line left
+    ld de, wMark + 6
+    ld c, 0                 ; the snippet's length
+.loop:
+    ld a, b
+    and a
+    jr z, .done
+    ld a, [hl]
+    cp $01
+    jr z, .two
+    cp $80
+    jr z, .two
+    ld a, c
+    cp MARK_SNIPPET
+    jr nc, .done
+    ld a, [hl+]
+    ld [de], a
+    inc de
+    inc c
+    dec b
+    jr .loop
+.two:
+    ld a, b
+    cp 2
+    jr c, .done
+    ld a, c
+    cp MARK_SNIPPET - 1
+    jr nc, .done
+    ld a, [hl+]
+    ld [de], a
+    inc de
+    ld a, [hl+]
+    ld [de], a
+    inc de
+    inc c
+    inc c
+    dec b
+    dec b
+    jr .loop
+.done:
+    ld a, c
+    ld [wMark + 5], a
+    ret
+
+RenderMarks:
+    call SelectGlyphs
+    call MarkRows
+    call MenuLayout
+    call ScrollToSel
+    xor a
+    ld [wPenOffset], a
+    ld hl, wNumber
+    ld a, [wMarkCount]
+    call WriteDigits
+    ld de, TextOfMax
+    call AppendText
+    xor a
+    ld hl, TextBookmarks
+    ld de, wNumber
+    call MenuBar
+    xor a
+    ld [wRow], a
+.row:
+    ld a, [wRow]
+    ld b, a
+    ld a, [wRowsShown]
+    cp b
+    jr z, .rows
+    ld a, [wSelTop]
+    add b
+    ld c, a
+    ld a, [wRowCount]
+    cp c
+    jr z, .rows
+    ld a, c
+    call DrawMarkRow
+    ld hl, wRow
+    inc [hl]
+    jr .row
+.rows:
+    ld a, [wSel]
+    call InvertRow
+    ld a, [wSel]
+    call RowKind
+    ld hl, MarkHints
+    call Pick
+    jp BottomBar
+
+; DrawMarkRow: row a of the list as row wRow of those shown: its text on
+; the left, how far through the book on the right.
+DrawMarkRow:
+    call RowKind
+    ld [wRowKind], a
+    ld a, c
+    ld [wRowMark], a
+    ld a, [wRow]
+    call RowY
+    ld [wPenY], a
+    ld a, [wRowKind]
+    cp ROW_MARK
+    jr nz, .line
+    ld a, [wRowMark]
+    call ReadMark
+    ld a, [wMark + 4]
+    jr .percent
+.line:
+    ld de, wBackTop         ; ROW_BACK
+    and a
+    jr z, .at
+    ld de, wIndex
+    cp ROW_INDEX
+    jr z, .at
+    ld de, wTop             ; ROW_ADD
+.at:
+    ld hl, wPct
+    call Copy4
+    call PercentLine
+.percent:
+    ld hl, wNumber
+    call WriteNumber
+    ld hl, wNumber
+    call TextWidth
+    ld b, a
+    ld a, SCREEN_W - 3
+    sub b
+    ld [wPenX], a
+    sub 6
+    ld [wTmp], a
+    ld hl, wNumber
+    call DrawText
+    ld a, [wTmp]            ; the text stops short of it
+    ld [wClip], a
+    ld a, [wRowKind]
+    cp ROW_MARK
+    jr z, .snippet
+    ld hl, MarkLabels
+    call Pick
+    ld a, 3
+    ld [wPenX], a
+    call DrawText
+    jr .done
+.snippet:
+    ld hl, wLine
+    ld de, wMark + 5
+    ld a, [de]
+    inc a
+    ld c, a
+    ld b, 0
+    call Copy
+    ld a, 3
+    ld [wPenOffset], a
+    call DrawLine
+    xor a
+    ld [wPenOffset], a
+.done:
+    ld a, $FF
+    ld [wClip], a
+    ret
+
+; -- Settings: Up and Down choose, Left and Right (or A) change.
+
+SettingsKeys:
+    ld a, b
+    ld [wKeys], a
+    and (1 << KEY_B) | (1 << KEY_SELECT)
+    jp nz, CloseMenu
+    ld a, SETTINGS_ROWS
+    ld [wRowCount], a
+    call Choose
+    call c, SetDirty
+    ld a, [wKeys]
+    and (1 << KEY_RIGHT) | (1 << KEY_A)
+    jr z, .notright
+    ld a, 1
+    ld [wDown], a
+    call ChangeSetting
+.notright:
+    ld a, [wKeys]
+    bit KEY_LEFT, a
+    ret z
+    xor a
+    ld [wDown], a
+ChangeSetting:
+    call SetDirty
+    ld a, [wSel]
+    and a
+    jr nz, .notcolours
+    ld a, [wDown]
+    and a
+    ld a, [wScheme]
+    jr z, .back
+    inc a
+    inc a
+.back:
+    dec a
+    and 3
+    ld [wScheme], a
+    jp ApplyScheme
+.notcolours:
+    dec a
+    jr nz, .notbar
+    ld a, [wBars]
+    xor 1
+    ld [wBars], a
+    jp Layout
+.notbar:
+    dec a
+    jp z, ChangeMode
+    ld a, [wSkipCover]
+    xor 1
+    ld [wSkipCover], a
+    ret
+
+RenderSettings:
+    call SelectGlyphs
+    call MenuLayout
+    xor a
+    ld [wPenOffset], a
+    ld hl, TextSettings
+    ld de, 0
+    call MenuBar
+    ld a, [wLineHeight]
+    cp 17
+    jr c, .h
+    ld a, 16
+.h:
+    add 6
+    ld [wRowH], a
+    xor a
+    ld [wRow], a
+.row:
+    ; The row's top: below the bar, a row height each.
+    ld a, [wRow]
+    ld b, a
+    inc b
+    ld a, [wRowH]
+    ld c, a
+    ld a, [wMenuBar]
+    add 2
+.mul:
+    dec b
+    jr z, .y
+    add c
+    jr .mul
+.y:
+    ld [wInvY], a
+    add 3
+    ld [wPenY], a
+    ld a, 6
+    ld [wPenX], a
+    ld a, [wRow]
+    ld hl, SettingLabels
+    call Pick
+    call DrawText
+    call SettingValue
+    push hl
+    call TextWidth
+    ld b, a
+    ld a, SCREEN_W - 12
+    sub b
+    ld [wTmp], a
+    ld [wPenX], a
+    pop hl
+    call DrawText
+    ld a, [wSel]
+    ld b, a
+    ld a, [wRow]
+    cp b
+    jr nz, .next
+    ; The chosen row: < value >, dark on light.
+    ld hl, TextLess
+    call TextWidth
+    ld b, a
+    ld a, [wTmp]
+    sub 4
+    sub b
+    ld [wPenX], a
+    ld hl, TextLess
+    call DrawText
+    ld a, SCREEN_W - 9
+    ld [wPenX], a
+    ld hl, TextMore
+    call DrawText
+    ld a, [wRowH]
+    ld [wInvH], a
+    xor a
+    ld [wInvX0], a
+    ld a, SCREEN_W
+    ld [wInvX1], a
+    call Invert
+.next:
+    ld a, [wRow]
+    inc a
+    ld [wRow], a
+    cp SETTINGS_ROWS
+    jp nz, .row
+    ld hl, TextChange
+    jp BottomBar
+
+; SettingValue: hl = the text of setting wRow's value.
+SettingValue:
+    ld a, [wRow]
+    and a
+    jr nz, .notcolours
+    ld hl, SchemeNames
+    ldh a, [hIsCGB]
+    and a
+    jr nz, .scheme
+    ld hl, SchemeNamesDMG
+.scheme:
+    ld a, [wScheme]
+    jp Pick
+.notcolours:
+    dec a
+    jr nz, .notbar
+    ld hl, TextShown
+    ld a, [wBars]
+    and a
+    ret nz
+    ld hl, TextHidden
+    ret
+.notbar:
+    dec a
+    jr nz, .cover
+    ld hl, ModeLongNames
+    ld a, [wMode]
+    jp Pick
+.cover:
+    ld hl, TextShow
+    ld a, [wSkipCover]
+    and a
+    ret z
+    ld hl, TextSkip
+    ret
+
+TextBookmarks: db "Bookmarks", 0
+TextOfMax: db " of 20", 0   ; MAX_MARKS (no slash: some fonts draw '/' as '\\')
+TextSettings: db "Settings", 0
+TextChange: db "Left, Right: change", 0
+TextLess: db "<", 0
+TextMore: db ">", 0
+TextShown: db "Shown", 0
+TextHidden: db "Hidden", 0
+TextShow: db "Show", 0
+TextSkip: db "Skip", 0
+NoteAdded: db "Added", 0
+NoteDeleted: db "Deleted", 0
+NoteAlready: db "Already marked", 0
+NoteFull: db "Full: delete one first", 0
+
+MarkLabels:
+    dw .back, .index, .add
+.back:  db "Go back", 0
+.index: db "Go to the index", 0
+.add:   db "Add a bookmark here", 0
+
+MarkHints:
+    dw .go, .go, .add, .mark
+.go:    db "A: go   B: back", 0
+.add:   db "A: add   B: back", 0
+.mark:  db "A: go   Select: delete", 0
+
+SettingLabels:
+    dw .colours, .bar, .scroll, .cover
+.colours: db "Colours", 0
+.bar:     db "Bar", 0
+.scroll:  db "Scroll by", 0
+.cover:   db "Cover", 0
+
+SchemeNames:
+    dw .ink, .white, .sepia, .night
+.ink:   db "Ink", 0
+.white: db "White on black", 0
+.sepia: db "Sepia", 0
+.night: db "Night", 0
+
+SchemeNamesDMG:
+    dw SchemeNames.ink, SchemeNames.white, .grey, SchemeNames.night
+.grey:  db "Grey", 0
+
+ModeLongNames:
+    dw .line, .page, .chapter, .volume
+.line:    db "Line", 0
+.page:    db "Page", 0
+.chapter: db "Chapter", 0
+.volume:  db "Volume", 0
+
 ; ---- The save
 
-; BuildState: the state to save, in wStateNew: "MBG1", the book (its
-; checksum and line count), the top line, scroll setting, scheme, bars.
+; BuildState: the state to save, in wStateNew: "MBG2", the book (its
+; checksum and line count), the top line, scroll setting, scheme, bars,
+; whether to skip the cover. ("MBG1" saves, without the last, still load.)
 BuildState:
     ld hl, wStateNew
     ld a, 'M'
@@ -2485,7 +3534,7 @@ BuildState:
     ld [hl+], a
     ld a, 'G'
     ld [hl+], a
-    ld a, '1'
+    ld a, '2'
     ld [hl+], a
     call BookId
     ld de, wTop
@@ -2497,7 +3546,7 @@ BuildState:
     ld [hl+], a
     ld a, [wBars]
     ld [hl+], a
-    xor a
+    ld a, [wSkipCover]
     ld [hl], a
     ret
 
@@ -2524,9 +3573,9 @@ LoadState:
     ld [RAM_ENABLE], a
     xor a
     ld [RAM_BANK], a
-    ld hl, wStateSaved
+    ld hl, wStateSaved      ; and the bookmark count, wSavedCount
     ld de, SAVE_RAM
-    ld bc, STATE_LEN
+    ld bc, STATE_LEN + 1
     call Copy
     xor a
     ld [RAM_ENABLE], a
@@ -2535,9 +3584,20 @@ LoadState:
     ld de, wStateNew
     ld b, 8
 .compare:
+    ld a, b
+    cp 8 - 3
+    jr z, .version
     ld a, [de]
     cp [hl]
     ret nz
+    jr .next
+.version:
+    ld a, [hl]
+    cp '1'
+    jr z, .next
+    cp '2'
+    ret nz
+.next:
     inc hl
     inc de
     dec b
@@ -2559,6 +3619,16 @@ LoadState:
     ld a, [wStateSaved + 14]
     and 1
     ld [wBars], a
+    ld a, [wStateSaved + 3]
+    cp '2'
+    ret nz
+    ld a, [wStateSaved + 15]
+    and 1
+    ld [wSkipCover], a
+    ld a, [wSavedCount]
+    cp MAX_MARKS + 1
+    ret nc
+    ld [wMarkCount], a
     ret
 
 ; MaybeSave: save the state once it has stayed changed for a while.
@@ -2583,21 +3653,34 @@ MaybeSave:
     inc a
     ld [wUnsavedFor], a
     cp SAVE_DELAY
-    ret c
+    ret c                   ; on into SaveState
+
+; SaveState: save the state now, with the bookmark count.
+SaveState:
+    call BuildState
     xor a
     ld [wUnsavedFor], a
     ld hl, wStateSaved
     ld de, wStateNew
     ld bc, STATE_LEN
     call Copy
-    ld a, $0A
-    ld [RAM_ENABLE], a
-    xor a
-    ld [RAM_BANK], a
+    call RamOn
     ld hl, SAVE_RAM
     ld de, wStateSaved
     ld bc, STATE_LEN
     call Copy
+    ld a, [wMarkCount]      ; at SAVE_COUNT
+    ld [hl], a
+    jp RamOff
+
+RamOn:
+    ld a, $0A
+    ld [RAM_ENABLE], a
+    xor a
+    ld [RAM_BANK], a
+    ret
+
+RamOff:
     xor a
     ld [RAM_ENABLE], a
     ret
@@ -2687,12 +3770,34 @@ wInvLast: ds 1
 wNumber: ds 6
 wStateNew: ds STATE_LEN
 wStateSaved: ds STATE_LEN
+wSavedCount: ds 1           ; follows wStateSaved (LoadState)
 wUnsavedFor: ds 1
 wSavedTop: ds 4
 wSavedScreen: ds 1
 wReadyTop: ds 4
 wReadyMode: ds 1
 wReadyBars: ds 1
+wPct: ds 4
+wClip: ds 1                 ; DrawGlyph draws glyphs ending by this x
+wSkipCover: ds 1
+wIndex: ds 4
+wHasIndex: ds 1
+wBackTop: ds 4              ; where "Go back" goes
+wHasBack: ds 1
+wMarkCount: ds 1
+wMark: ds MARK_LEN
+wSel: ds 1                  ; a list's chosen row
+wOldSel: ds 1
+wSelTop: ds 1               ; ... and its first row shown
+wRowCount: ds 1
+wRowsShown: ds 1
+wFirstMark: ds 1            ; rows before the bookmarks
+wRow: ds 1
+wRowKind: ds 1
+wRowMark: ds 1
+wRowH: ds 1
+wMenuBar: ds 1
+wNote: ds 2                 ; a message for the bottom bar, or 0
 
 SECTION "hram", HRAM
 hVBlank: ds 1

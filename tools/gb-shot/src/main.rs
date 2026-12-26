@@ -9,6 +9,9 @@
 //!
 //! `--time KEY` presses KEY once after the other keys and prints how many
 //! frames pass from the press until the screen stops changing.
+//!
+//! `--sav FILE` keeps the cartridge RAM in FILE: loaded at the start if it
+//! exists, written at the end.
 
 use mizu_core::{GameBoy, GameBoyConfig, JoypadButton};
 
@@ -43,6 +46,7 @@ fn main() {
     let mut keys = String::new();
     let mut wait = 60;
     let mut time = None;
+    let mut sav = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -50,6 +54,10 @@ fn main() {
             "--keys" => {
                 i += 1;
                 keys = args[i].clone();
+            }
+            "--sav" => {
+                i += 1;
+                sav = Some(std::path::PathBuf::from(&args[i]));
             }
             "--time" => {
                 i += 1;
@@ -69,8 +77,8 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut gb = GameBoy::builder(&rom)
         .config(GameBoyConfig { is_dmg: dmg })
-        .sram_file(dir.join("save.sav"))
-        .save_on_shutdown(false)
+        .sram_file(sav.clone().unwrap_or_else(|| dir.join("save.sav")))
+        .save_on_shutdown(sav.is_some())
         .build()
         .expect("load ROM");
     let run = |gb: &mut GameBoy, frames: u32| {
@@ -121,5 +129,6 @@ fn main() {
         }
         println!("{changed} frames");
     }
+    drop(gb); // writes --sav
     std::fs::remove_dir_all(&dir).ok();
 }

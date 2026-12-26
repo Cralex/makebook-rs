@@ -17,13 +17,22 @@ const TEMPLATE_LEN: usize = 0x20000;
 /// This project's GB reader, the template GB books are built on unless
 /// Makebook's is given (`crates/reader-gb`).
 pub const READER: &[u8] = include_bytes!("gb/reader.gb");
-/// Where this project's GB reader is marked, and the mark.
+/// Where this project's GB reader is marked, and the mark: this and a
+/// version digit.
 const MARKER_AT: usize = 0x160;
-const MARKER: &[u8; 16] = b"makebook-rs gb 1";
+const MARKER: &[u8; 15] = b"makebook-rs gb ";
+/// From version 2, the reader takes fields of ours here: the index line
+/// (`~i`) + 1, or 0, u32 LE.
+const INDEX_AT: usize = 0x170;
 
 /// Whether a GB ROM is this project's reader (or a book built on it).
 pub fn is_ours(rom: &[u8]) -> bool {
     rom.get(MARKER_AT..MARKER_AT + MARKER.len()) == Some(MARKER)
+}
+
+/// The version of our reader in a ROM (0 if it isn't ours).
+fn our_version(rom: &[u8]) -> u8 {
+    if is_ours(rom) { rom.get(MARKER_AT + MARKER.len()).map_or(0, |d| d.wrapping_sub(b'0')) } else { 0 }
 }
 /// Most banks Makebook writes (MBC5's 8 MB).
 const MAX_BANKS: usize = 0x200;
@@ -471,6 +480,9 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     rom[0x157..0x15B].copy_from_slice(&[1, 0, 2, 0]);
     rom[0x15B] = opts.splash_count;
     rom[0x15C..0x160].copy_from_slice(&filler.line.to_le_bytes());
+    if our_version(&rom) >= 2 {
+        rom[INDEX_AT..INDEX_AT + 4].copy_from_slice(&layout.index_line.map_or(0, |l| l + 1).to_le_bytes());
+    }
     let sum = rom[0x134..0x14D].iter().fold(0x19u8, |a, &b| a.wrapping_add(b));
     rom[0x14D] = sum.wrapping_neg();
     rom[0x14E] = 0;

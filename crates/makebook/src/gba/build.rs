@@ -502,7 +502,7 @@ pub(crate) struct Layout<'a> {
     /// Line of every `~c` in text order (+0x48).
     headings: Vec<u32>,
     volumes: Vec<u32>,
-    index_line: Option<u32>,
+    pub(crate) index_line: Option<u32>,
     pictures: Vec<(String, Picture)>,
     /// Songs in order of first use, by name as written.
     songs: Vec<(String, Song)>,

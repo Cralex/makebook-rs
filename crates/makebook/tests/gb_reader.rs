@@ -28,3 +28,19 @@ fn books_start_after_the_two_bank_reader() {
     let lines = book.lines().unwrap();
     assert_eq!(lines.len(), built.lines.len() + 2, "with the title rows");
 }
+
+#[test]
+fn the_index_line_is_written_for_the_reader() {
+    let source: String = (1..=50).map(|n| if n == 20 { "~iContents\n\n".to_string() } else { format!("Line {n}.\n\n") }).collect();
+    let opts = Options { title1: "Title".into(), title2: "Author".into(), ..Options::default() };
+    let built = gb::build(READER, &font(), &source, &opts).unwrap();
+    let index = u32::from_le_bytes(built.rom[0x170..0x174].try_into().unwrap());
+    assert!(index > 0, "an index is marked");
+    let lines = Book::new(&built.rom).unwrap().lines().unwrap();
+    // Line numbers don't count the two title rows.
+    let line = &lines[index as usize - 1 + 2];
+    assert!(line.1.windows(8).any(|w| w == b"Contents"), "{line:?}");
+    // Without `~i`, 0.
+    let plain = gb::build(READER, &font(), "Text.\n", &opts).unwrap();
+    assert_eq!(&plain.rom[0x170..0x174], &[0; 4]);
+}

@@ -14,6 +14,8 @@ below.
 | Left, Right | change the scroll setting: Line, Page, Chap, Vol |
 | A | colour scheme: ink, white on black, sepia, night |
 | B | the bar on and off |
+| Start | bookmarks |
+| Select | settings |
 
 Up and Down repeat while held. Chap and Vol appear only in books with
 chapters (`~c`) or volumes (`~v`). The book opens on its cover (the title
@@ -23,10 +25,27 @@ the bottom of the screen is. On the original Game Boy the schemes are
 shades of grey. As in Makebook's reader, the text starts a pixel in from
 the left edge of the screen.
 
+**Bookmarks** (Start) lists up to 20 places in the book, in order, each
+with the start of its line and how far through the book it is. If the
+book marks an index (`~i`, such as a table of contents), a row goes to it;
+the next row adds a bookmark where you are. A goes to a bookmark, Select
+deletes it, and B or Start closes the list. After going to a bookmark or
+the index, a "Go back" row at the top of the list returns to where you
+were. (On the GBA reader B does that, but here B is the bar's button.)
+
+**Settings** (Select): colour scheme, the bar, the scroll setting, and
+whether the book opens on its cover or straight on the text. Up and Down
+choose, Left and Right (or A) change, and B or Select closes.
+
 The reader saves the position and settings in the cartridge's RAM about
-1.5 seconds after they change, and takes them back when the same book
-starts again: 16 bytes at the start of RAM, `MBG1`, the book's checksum
-and line count, the top line, the scroll setting, scheme and bar.
+1.5 seconds after they change, and bookmarks as soon as they change, and
+takes them back when the same book starts again. The save is at the start
+of RAM: 16 bytes of `MBG2`, the book's checksum and line count, the top
+line, the scroll setting, scheme, bar and whether to skip the cover; then
+the number of bookmarks (at 0x10), and from 0x20 the bookmarks, 32 bytes
+each: the line, its percentage, and the start of its text (a length and up
+to 26 bytes of the stored line). Saves from the first version (`MBG1`,
+without bookmarks) still load.
 
 ## How it works
 
@@ -36,7 +55,8 @@ and line count, the top line, the scroll setting, scheme and bar.
 changing the reader needs RGBDS.
 
 The ROM is 32 KB (two banks), so a book's text starts at bank 2; it is
-marked by `makebook-rs gb 1` at 0x160. Otherwise books use the format
+marked by `makebook-rs gb 2` at 0x160, and the builder writes the index
+line (`~i`) + 1, or 0, at 0x170 (u32 LE). Otherwise books use the format
 Makebook's GB reader reads (see "GB book ROMs" in
 [formats.md](formats.md)): the header fields at 0x150-0x15F, text banks
 of sectors of lines, and a glyph bank.
@@ -79,9 +99,14 @@ lost while a page is drawn; drawing ahead stops for any key but Down.
 A page turn takes about 3 frames (0.05 seconds) on a Game Boy Color and 4
 on the original Game Boy when it was drawn ahead; otherwise, as after Up or
 when keys come faster than pages can be drawn ahead, a full page of text
-takes about 9 frames (0.15 seconds) on a Game Boy Color and 15 (0.25
+takes about 8 frames (0.13 seconds) on a Game Boy Color and 12 (0.2
 seconds) on the original Game Boy. Of that, drawing the glyphs is about
 half.
+
+The bookmarks and settings screens are drawn into the same copy. Bookmarks
+are kept in the cartridge's RAM (WRAM has no room for them) and read from
+there a row at a time. Moving the chosen row between bookmarks only
+inverts the two rows.
 
 `tools/gb-shot` runs a ROM in an emulator (mizu-core), presses buttons and
 saves the screen, for checking the reader without an emulator window:
@@ -92,11 +117,11 @@ cd tools/gb-shot && cargo run --release -- book.gb out.png --keys a,down --time 
 ```
 
 The second prints how many frames a page turn takes: from pressing Down to
-the last frame that changed the screen.
+the last frame that changed the screen. `--sav save.sav` keeps the
+cartridge's RAM between runs, for checking what the reader saves.
 
 ## Not yet
 
-- Bookmarks and a settings screen, as in the GBA reader.
 - Faster drawing when the page wasn't drawn ahead: lines are decoded and
   glyphs set up one at a time.
 - Comparing with Makebook's GB reader (its scroll-bar languages, header
