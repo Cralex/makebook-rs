@@ -33,7 +33,8 @@ the left edge of the screen.
 **Links** (`~g{name}...~/g` to a `~t{name}`) are underlined. A starts
 choosing one, the first on screen shown light on dark; Down and Right
 choose the next, Up and Left the one before, scrolling a line past the
-last or first. A follows it and B stops choosing. B in the text goes back
+last or first. A follows it and B stops choosing. While choosing, the
+bar (if shown) says "Links: A follow, B back", as on the GBA reader. B in the text goes back
 to where you followed a link, bookmark or the index from (up to 8 places).
 A link's part on each line counts as one, as on the GBA reader. GB books
 have no music, so play links (`~p`) are plain text.

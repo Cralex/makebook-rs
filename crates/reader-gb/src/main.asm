@@ -1630,6 +1630,12 @@ DrawBar:
     ld [wBarMode], a
     ld [wSelStart], a
     ld [wSelEnd], a
+    ld a, [wCursor]         ; choosing a link: say so, as the GBA reader does
+    and a
+    jr z, .mode
+    ld hl, TextLinks
+    call DrawText
+    jr .percent
 .mode:
     ld a, [wBarMode]
     call ModeAvailable
@@ -1662,6 +1668,7 @@ DrawBar:
     jr nz, .mode
 
     ; How far: "nn%", right-aligned.
+.percent:
     call Percent
     ld hl, wNumber
     call WriteNumber
@@ -4186,6 +4193,7 @@ SettingValue:
     ld hl, TextSkip
     ret
 
+TextLinks: db "Links: A follow, B back", 0
 TextBookmarks: db "Bookmarks", 0
 TextOfMax: db " of 20", 0   ; MAX_MARKS (no slash: some fonts draw '/' as '\\')
 TextSettings: db "Settings", 0
