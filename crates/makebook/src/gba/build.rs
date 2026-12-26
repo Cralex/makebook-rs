@@ -508,8 +508,8 @@ pub(crate) struct Layout<'a> {
     /// Link start code to repeat at the start of a continuation line.
     open_link: Option<Vec<u8>>,
     link_ids: HashMap<String, u32>,
-    link_names: Vec<String>,
-    targets: HashMap<String, u32>,
+    pub(crate) link_names: Vec<String>,
+    pub(crate) targets: HashMap<String, u32>,
     /// Line of every `~c` in text order (+0x48).
     headings: Vec<u32>,
     volumes: Vec<u32>,
@@ -1159,8 +1159,9 @@ pub struct Built {
     pub glyphs: Vec<char>,
 }
 
-/// Lay source text out into engine lines. `gb`: for the GB reader, which
-/// has no links, pictures or songs (their markup is dropped).
+/// Lay source text out into engine lines. `gb`: for a GB reader, which has
+/// no songs, nor links unless `gb_links` (this project's reader); their
+/// markup is dropped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out<'a>(
     font: &'a Font,
@@ -1170,6 +1171,7 @@ pub(crate) fn lay_out<'a>(
     base_dir: &std::path::Path,
     screen: Screen,
     gb: bool,
+    gb_links: bool,
     writing: Writing,
     typesetting: &'a Typesetting,
     midi: midi::Conversion,
@@ -1224,15 +1226,17 @@ pub(crate) fn lay_out<'a>(
         for mut p in parse(&text, newlines_per_paragraph) {
             if gb {
                 let before = p.items.len();
-                p.items.retain(|i| {
-                    !matches!(i, Item::LinkStart(_) | Item::PlayStart(_) | Item::LinkEnd | Item::Music(..) | Item::Target(_))
+                p.items.retain(|i| match i {
+                    Item::PlayStart(_) | Item::Music(..) => false,
+                    Item::LinkStart(_) | Item::LinkEnd | Item::Target(_) => gb_links,
+                    _ => true,
                 });
                 dropped |= p.items.len() != before;
             }
             layout.paragraph(&p)?;
         }
     }
-    let w = "links and songs are left out: the GB reader has none".to_owned();
+    let w = if gb_links { "songs are left out: the GB reader has no music" } else { "links and songs are left out: the GB reader has none" }.to_owned();
     if dropped && !layout.warnings.contains(&w) {
         layout.warnings.push(w);
     }
@@ -1260,7 +1264,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             )));
         }
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, opts.writing, &opts.typesetting, opts.midi)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, false, opts.writing, &opts.typesetting, opts.midi)?;
     if ours {
         // This project's reader doesn't decode JPEG: store the pixels.
         for (_, p) in &mut layout.pictures {

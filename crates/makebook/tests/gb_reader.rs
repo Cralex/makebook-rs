@@ -105,3 +105,22 @@ fn splash_screens_are_stored_as_tiles_for_the_reader() {
     let template = vec![0u8; 0x20000];
     assert!(gb::build(&template, &font(), "Text.\n", &opts).is_err());
 }
+
+#[test]
+fn links_are_kept_for_the_reader() {
+    let mut source = String::from("~g{end}To the end~/g and ~g{nowhere}nowhere~/g.\n\n");
+    source.extend((1..=40).map(|n| format!("Line {n}.\n\n")));
+    source.push_str("~t{end}The end.\n");
+    let opts = Options { title1: "Title".into(), title2: "Author".into(), ..Options::default() };
+    let built = gb::build(READER, &font(), &source, &opts).unwrap();
+    let rom = &built.rom;
+    let bank = usize::from(u16::from_le_bytes([rom[0x178], rom[0x179]]));
+    assert_eq!(u16::from_le_bytes([rom[0x17A], rom[0x17B]]), 2);
+    let target = u32::from_le_bytes(rom[bank * BANK..bank * BANK + 4].try_into().unwrap());
+    let lines = Book::new(rom).unwrap().lines().unwrap();
+    assert!(lines[target as usize + 2].1.windows(7).any(|w| w == b"The end"));
+    assert_eq!(&rom[bank * BANK + 4..bank * BANK + 8], &[0xFF; 4], "a missing target");
+    assert!(built.warnings.iter().any(|w| w.contains("nowhere")), "{:?}", built.warnings);
+    // The first line starts the link: `04 01` and its number.
+    assert!(lines[2].1.windows(6).any(|w| w == [4, 1, 0, 0, 0, 0]), "{:?}", lines[2].1);
+}

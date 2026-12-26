@@ -90,6 +90,8 @@ DEF H_CHECKSUM EQU $014E
 DEF H_INDEX EQU $0170         ; ours: the index line (`~i`) + 1, or 0
 DEF H_SPLASH_BANK EQU $0174   ; ours: the first splash screen's bank
 DEF H_SPLASH_COUNT EQU $0176  ; ... and how many
+DEF H_LINK_BANK EQU $0178     ; ours: the link table's first bank
+DEF H_LINK_COUNT EQU $017A    ; ... and how many links
 DEF H_LABELS EQU $0180        ; ours: the scroll bar's labels, or 0
 DEF SPLASH_LEN EQU 16 + 2 * SCREEN_TILES * 16 ; frames, then the tiles
 
@@ -107,10 +109,10 @@ DEF SCREEN_MARKS EQU 2        ; the bookmarks list (Start)
 DEF SCREEN_SETTINGS EQU 3     ; Select
 DEF SCREEN_SPLASH EQU 4       ; splash screen wSplash
 
-DEF ROW_BACK EQU 0            ; rows of the bookmarks list
-DEF ROW_INDEX EQU 1
-DEF ROW_ADD EQU 2
-DEF ROW_MARK EQU 3
+DEF ROW_INDEX EQU 0           ; rows of the bookmarks list
+DEF ROW_ADD EQU 1
+DEF ROW_MARK EQU 2
+DEF HISTORY_LEN EQU 8         ; places B goes back to
 DEF SETTINGS_ROWS EQU 4
 
 ; Bookmarks are kept in the cartridge RAM, after the state: a count, then
@@ -445,6 +447,9 @@ Prepare:
     ld a, [wScreen]         ; not for the lists
     cp SCREEN_MARKS
     ret nc
+    ld a, [wCursor]         ; nor while choosing a link
+    and a
+    ret nz
     ldh a, [hReady]
     and a
     ret nz
@@ -525,6 +530,9 @@ ShowReady:
     jr nz, .no
     ld a, [wScreen]
     cp SCREEN_TEXT
+    jr nz, .no
+    ld a, [wCursor]
+    and a
     jr nz, .no
     ld hl, wTop
     ld de, wReadyTop
@@ -1375,6 +1383,9 @@ HandleKeys:
     bit KEY_SELECT, a
     ld a, SCREEN_SETTINGS
     jp nz, OpenMenu
+    ld a, [wCursor]
+    and a
+    jp nz, CursorKeys
     ld a, [wKeys]
     bit KEY_DOWN, a
     jr z, .notdown
@@ -1406,20 +1417,16 @@ HandleKeys:
     ld a, [wKeys]
     bit KEY_A, a
     jr z, .nota
-    ld a, [wScheme]
-    inc a
-    and 3
-    ld [wScheme], a
-    call ApplyScheme
+    ld a, 1                 ; choose a link (if there are none, Render
+    ld [wCursor], a         ; turns this off again)
+    xor a
+    ld [wCursorLink], a
+    call SetDirty
 .nota:
     ld a, [wKeys]
     bit KEY_B, a
     ret z
-    ld a, [wBars]
-    xor 1
-    ld [wBars], a
-    call Layout
-    jp SetDirty
+    jp Back
 
 ; ---- Colours
 
@@ -1539,6 +1546,7 @@ Render:
     call SeekLine
     xor a
     ld [wPenY], a
+    ld [wLinkCount], a
 .line:
     ldh a, [hPreparing]     ; drawing ahead: stop for other keys
     and a
@@ -1566,6 +1574,7 @@ Render:
     ld [wCount], a
     jr nz, .line
 .bar:
+    call ShowCursor
     xor a
     ld [wPenOffset], a
     ld a, [wBars]
@@ -1785,17 +1794,20 @@ WriteDigits:
 DrawLine:
     xor a
     ld [wPenX], a
+    ld [wSpanOpen], a
     ld hl, wLine
     ld a, [hl+]
     ld b, a
 .loop:
     ld a, b
     and a
-    ret z
+    jp z, SpanEnd           ; the line's end ends a link
     ld a, [hl+]
     dec b
     cp $01
     jr z, .pen
+    cp $04
+    jr z, .link
     cp $80
     jr z, .extra
     jr nc, .loop
@@ -1830,6 +1842,41 @@ DrawLine:
     adc 0
     ld d, a
     jr .draw
+.link:                      ; `04 00` ends a link, `04 01 nnnn` starts one
+    ld a, b
+    and a
+    ret z
+    ld a, [hl+]
+    dec b
+    push hl
+    push bc
+    and a
+    jr z, .end
+    pop bc
+    pop hl
+    ld a, b
+    cp 4
+    ret c
+    inc hl                  ; the link's number, big-endian: the low 16 bits
+    inc hl
+    ld a, [hl+]
+    ld d, a
+    ld a, [hl+]
+    ld e, a
+    dec b
+    dec b
+    dec b
+    dec b
+    push hl
+    push bc
+    call SpanStart
+    jr .linked
+.end:
+    call SpanEnd
+.linked:
+    pop bc
+    pop hl
+    jr .loop
 
 ; MeasureLine: a = the width of the line in wLine (the pen at its end).
 MeasureLine:
@@ -1845,6 +1892,8 @@ MeasureLine:
     dec b
     cp $01
     jr z, .pen
+    cp $04
+    jr z, .link
     cp $80
     jr z, .extra
     jr nc, .loop
@@ -1884,6 +1933,24 @@ MeasureLine:
     adc 0
     ld d, a
     jr .add
+.link:                      ; skip `04 00` and `04 01 nnnn`
+    ld a, b
+    and a
+    jr z, .done
+    ld a, [hl+]
+    dec b
+    and a
+    jr z, .loop
+    ld a, b
+    cp 4
+    jr c, .done
+    inc hl
+    inc hl
+    inc hl
+    inc hl
+    sub 4
+    ld b, a
+    jr .loop
 .done:
     ld a, c
     ret
@@ -1967,6 +2034,15 @@ ENDR
 ; rows have pixels, the first of them, and its left and right bytes ORed
 ; down the rows.
 ScanGlyphs:
+    ld a, [wLineHeight]     ; links' underline: below the font's rows, if
+    dec a                   ; there is room
+    ld b, a
+    ld a, [wFontHeight]
+    cp b
+    jr c, .under
+    ld a, b
+.under:
+    ld [wUnderline], a
     ld a, [wLineHeight]     ; rows drawn: the line height, at most 16
     cp 17
     jr c, .rows
@@ -2438,8 +2514,15 @@ Invert:
     ret z
     ld e, a
 .row:
+    ld a, [wInvOr]
+    and a
     ld a, [hl]
+    jr nz, .or
     xor d
+    jr .put
+.or:
+    or d
+.put:
     ld [hl+], a
     inc hl
     inc c
@@ -2612,6 +2695,306 @@ Dma:
 .now:
     ldh [rHDMA5], a
     ret
+
+; ---- Links
+
+; SpanStart: a link (number de) starts at the pen.
+SpanStart:
+    push de
+    call SpanEnd
+    pop de
+    ld a, e
+    ld [wSpanId], a
+    ld a, d
+    ld [wSpanId + 1], a
+    call PenAt
+    ld [wSpanX0], a
+    ld a, 1
+    ld [wSpanOpen], a
+    ret
+
+; PenAt: a = the pen's x on the screen (at most SCREEN_W).
+PenAt:
+    ld a, [wPenOffset]
+    ld b, a
+    ld a, [wPenX]
+    add b
+    jr c, .edge
+    cp SCREEN_W
+    ret c
+.edge:
+    ld a, SCREEN_W
+    ret
+
+; SpanEnd: the link open in this line, if any, ends at the pen: it is
+; underlined, counted, and noted as the last (and the chosen, if it is).
+SpanEnd:
+    ld a, [wSpanOpen]
+    and a
+    ret z
+    xor a
+    ld [wSpanOpen], a
+    call PenAt
+    ld c, a                 ; x1: at least 2 past x0, within the screen
+    ld a, [wSpanX0]
+    ld b, a
+    ld a, c                 ; (right to left, the end is left of the start)
+    cp b
+    jr nc, .ordered
+    ld c, b
+    ld b, a
+.ordered:
+    ld a, b
+    cp SCREEN_W
+    ret nc                  ; off the screen
+    ld a, c
+    sub b
+    cp 2
+    jr nc, .wide
+    ld a, b
+    add 2
+    cp SCREEN_W + 1
+    jr c, .x1
+    ld a, SCREEN_W
+.x1:
+    ld c, a
+.wide:
+    ld a, [wPenY]
+    ld [wLastY], a
+    ld a, b
+    ld [wLastX0], a
+    ld [wInvX0], a
+    ld a, c
+    ld [wLastX1], a
+    ld [wInvX1], a
+    ld a, [wSpanId]
+    ld [wLastId], a
+    ld a, [wSpanId + 1]
+    ld [wLastId + 1], a
+    ld a, [wCursor]
+    and a
+    jr z, .count
+    ld a, [wCursorLink]
+    ld b, a
+    ld a, [wLinkCount]
+    cp b
+    call z, ChooseLast
+.count:
+    ld a, [wLinkCount]
+    inc a
+    jr z, .underline        ; (255 at most)
+    ld [wLinkCount], a
+.underline:
+    ld a, [wPenY]
+    ld b, a
+    ld a, [wUnderline]
+    add b
+    ld [wInvY], a
+    ld a, 1
+    ld [wInvH], a
+    ld [wInvOr], a
+    call Invert
+    xor a
+    ld [wInvOr], a
+    ret
+
+; ChooseLast: the last link drawn is the chosen one.
+ChooseLast:
+    ld hl, wChosenY
+    ld de, wLastY
+    ld bc, 5
+    jp Copy
+
+; ShowCursor: after the text's lines, while choosing a link: the chosen one
+; light on dark (the last, if the chosen is past it), or no more choosing
+; if there are none.
+ShowCursor:
+    ld a, [wCursor]
+    and a
+    ret z
+    ld a, [wLinkCount]
+    and a
+    jr z, .none
+    ld b, a
+    ld a, [wCursorLink]
+    cp b
+    jr c, .chosen
+    ld a, b
+    dec a
+    ld [wCursorLink], a
+    call ChooseLast
+.chosen:
+    ld a, [wChosenX0]
+    ld [wInvX0], a
+    ld a, [wChosenX1]
+    ld [wInvX1], a
+    ld a, [wChosenY]
+    ld [wInvY], a
+    ld a, [wLineHeight]
+    ld [wInvH], a
+    jp Invert
+.none:
+    xor a
+    ld [wCursor], a
+    ret
+
+; CursorKeys: while choosing a link: Down and Right the next, Up and Left
+; the one before (past the last or first, a line on), A follows, B stops.
+CursorKeys:
+    ld a, [wKeys]
+    bit KEY_B, a
+    jr z, .notb
+    xor a
+    ld [wCursor], a
+    jp SetDirty
+.notb:
+    bit KEY_A, a
+    jp nz, Follow
+    and (1 << KEY_DOWN) | (1 << KEY_RIGHT)
+    jr z, .notnext
+    ld a, [wLinkCount]
+    ld b, a
+    ld a, [wCursorLink]
+    inc a
+    cp b
+    jr nc, .down
+    ld [wCursorLink], a
+    jp SetDirty
+.down:
+    ld hl, wTmp32
+    ld a, 1
+    call Byte32
+    ld hl, wTarget
+    ld de, wTop
+    call Copy4
+    ld hl, wTarget
+    ld de, wTmp32
+    call Add32
+    jp GoTarget
+.notnext:
+    ld a, [wKeys]
+    and (1 << KEY_UP) | (1 << KEY_LEFT)
+    ret z
+    ld a, [wCursorLink]
+    and a
+    jr z, .up
+    dec a
+    ld [wCursorLink], a
+    jp SetDirty
+.up:
+    ld hl, wTop
+    ld a, [hl+]
+    or [hl]
+    inc hl
+    or [hl]
+    inc hl
+    or [hl]
+    ret z                   ; at the top
+    ld hl, wTmp32
+    ld a, 1
+    call Byte32
+    ld hl, wTarget
+    ld de, wTop
+    call Copy4
+    ld hl, wTarget
+    ld de, wTmp32
+    call Sub32
+    ld a, $FF               ; the last link, once drawn
+    ld [wCursorLink], a
+    jp GoTarget
+
+; Follow: go to the chosen link's target, from the link table (4096 to a
+; bank), remembering where we were for B.
+Follow:
+    ld a, [wChosenId]
+    ld l, a
+    ld a, [wChosenId + 1]
+    ld h, a
+    ld a, [H_LINK_COUNT]    ; a number the table has
+    sub l
+    ld c, a
+    ld a, [H_LINK_COUNT + 1]
+    sbc h
+    ret c
+    or c
+    ret z
+    ld a, h
+    swap a
+    and $0F
+    ld e, a
+    ld d, 0
+    push hl
+    ld a, [H_LINK_BANK]
+    add e
+    ld e, a
+    ld a, [H_LINK_BANK + 1]
+    adc d
+    ld d, a
+    call SwitchBank
+    pop hl
+    ld a, h
+    and $0F
+    ld h, a
+    add hl, hl
+    add hl, hl
+    ld de, $4000
+    add hl, de
+    ld d, h
+    ld e, l
+    ld hl, wTarget
+    call Copy4
+    ld hl, wTarget
+    ld de, wTotal
+    call Cmp32
+    ret nc                  ; no such line (a missing target)
+    call PushHistory
+    xor a
+    ld [wCursor], a
+    call SetDirty
+    jp GoTarget
+
+; PushHistory: remember the top line for B (dropping the oldest if full).
+PushHistory:
+    ld a, [wHistoryLen]
+    cp HISTORY_LEN
+    jr c, .room
+    ld hl, wHistory
+    ld de, wHistory + 4
+    ld bc, 4 * (HISTORY_LEN - 1)
+    call Copy
+    ld a, HISTORY_LEN - 1
+    ld [wHistoryLen], a
+.room:
+    add a
+    add a
+    ld e, a
+    ld d, 0
+    ld hl, wHistory
+    add hl, de
+    ld de, wTop
+    call Copy4
+    ld hl, wHistoryLen
+    inc [hl]
+    ret
+
+; Back: B, to where the last link, bookmark or index was followed from.
+Back:
+    ld a, [wHistoryLen]
+    and a
+    ret z
+    dec a
+    ld [wHistoryLen], a
+    add a
+    add a
+    ld e, a
+    ld d, 0
+    ld hl, wHistory
+    add hl, de
+    ld d, h
+    ld e, l
+    ld hl, wTarget
+    call Copy4
+    jp GoTarget
 
 ; ---- Splash screens
 
@@ -2822,6 +3205,7 @@ LoadIndex:
 OpenMenu:
     ld [wScreen], a
     xor a
+    ld [wCursor], a
     ld [wSel], a
     ld [wSelTop], a
     ld [wNote], a
@@ -3074,15 +3458,12 @@ Pick:
     ld l, a
     ret
 
-; -- The bookmarks list: "Go back" after a jump from it, "Go to the index"
-; if the book has one, "Add a bookmark here", then the bookmarks in order.
+; -- The bookmarks list: "Go to the index" if the book has one, "Add a
+; bookmark here", then the bookmarks in order.
 
 ; MarkRows: wFirstMark and wRowCount.
 MarkRows:
-    ld a, [wHasBack]
-    ld b, a
     ld a, [wHasIndex]
-    add b
     inc a
     ld [wFirstMark], a
     ld b, a
@@ -3094,15 +3475,6 @@ MarkRows:
 ; RowKind: a = what row a of the list is (ROW_...), c the bookmark.
 RowKind:
     ld c, a
-    ld a, [wHasBack]
-    and a
-    jr z, .noback
-    ld a, c
-    and a
-    ld a, ROW_BACK
-    ret z
-    dec c
-.noback:
     ld a, [wHasIndex]
     and a
     jr z, .noindex
@@ -3188,15 +3560,6 @@ MarksKeys:
     call RowKind
     cp ROW_ADD
     jp z, AddMark
-    cp ROW_BACK
-    jr nz, .notback
-    ld hl, wTarget
-    ld de, wBackTop
-    call Copy4
-    xor a
-    ld [wHasBack], a
-    jr .jump
-.notback:
     cp ROW_INDEX
     jr nz, .mark
     ld hl, wTarget
@@ -3210,12 +3573,7 @@ MarksKeys:
     ld de, wMark
     call Copy4
 .remember:
-    ld hl, wBackTop
-    ld de, wTop
-    call Copy4
-    ld a, 1
-    ld [wHasBack], a
-.jump:
+    call PushHistory
     call CloseMenu
     jp GoTarget
 .nota:
@@ -3395,6 +3753,8 @@ Snippet:
     and a
     jr z, .done
     ld a, [hl]
+    cp $04
+    jr z, .link
     cp $01
     jr z, .two
     cp $80
@@ -3425,6 +3785,24 @@ Snippet:
     inc c
     dec b
     dec b
+    jr .loop
+.link:                      ; left out: `04 00`, `04 01 nnnn`
+    inc hl
+    dec b
+    jr z, .done
+    ld a, [hl+]
+    dec b
+    and a
+    jr z, .loop
+    ld a, b
+    cp 4
+    jr c, .done
+    inc hl
+    inc hl
+    inc hl
+    inc hl
+    sub 4
+    ld b, a
     jr .loop
 .done:
     ld a, c
@@ -3493,9 +3871,6 @@ DrawMarkRow:
     ld a, [wMark + 4]
     jr .percent
 .line:
-    ld de, wBackTop         ; ROW_BACK
-    and a
-    jr z, .at
     ld de, wIndex
     cp ROW_INDEX
     jr z, .at
@@ -3827,13 +4202,12 @@ NoteAlready: db "Already marked", 0
 NoteFull: db "Full: delete one first", 0
 
 MarkLabels:
-    dw .back, .index, .add
-.back:  db "Go back", 0
+    dw .index, .add
 .index: db "Go to the index", 0
 .add:   db "Add a bookmark here", 0
 
 MarkHints:
-    dw .go, .go, .add, .mark
+    dw .go, .add, .mark
 .go:    db "A: go   B: back", 0
 .add:   db "A: add   B: back", 0
 .mark:  db "A: go   Select: delete", 0
@@ -4126,8 +4500,24 @@ wClip: ds 1                 ; DrawGlyph draws glyphs ending by this x
 wSkipCover: ds 1
 wIndex: ds 4
 wHasIndex: ds 1
-wBackTop: ds 4              ; where "Go back" goes
-wHasBack: ds 1
+wHistory: ds 4 * HISTORY_LEN ; top lines B goes back to, the last last
+wHistoryLen: ds 1
+wCursor: ds 1               ; choosing a link (A)
+wCursorLink: ds 1           ; ... the chosen one, of those on screen
+wLinkCount: ds 1            ; links on screen (each line's part counts)
+wSpanOpen: ds 1             ; DrawLine is in a link ...
+wSpanX0: ds 1               ; ... from here
+wSpanId: ds 2               ; ... of this number
+wLastY: ds 1                ; the last link drawn: its line, x0, x1, number
+wLastX0: ds 1
+wLastX1: ds 1
+wLastId: ds 2
+wChosenY: ds 1              ; the chosen one, likewise
+wChosenX0: ds 1
+wChosenX1: ds 1
+wChosenId: ds 2
+wUnderline: ds 1            ; links' underline: rows below a line's top
+wInvOr: ds 1                ; Invert sets the pixels instead
 wMarkCount: ds 1
 wMark: ds MARK_LEN
 wSel: ds 1                  ; a list's chosen row

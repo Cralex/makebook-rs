@@ -12,8 +12,8 @@ below.
 |---|---|
 | Up, Down | back or forward by the scroll setting |
 | Left, Right | change the scroll setting: Line, Page, Chap, Vol |
-| A | colour scheme: ink, white on black, sepia, night |
-| B | the bar on and off |
+| A | choose a link (then Up, Down, Left, Right move, A follows, B stops) |
+| B | go back from a link, bookmark or the index |
 | Start | bookmarks |
 | Select | settings |
 
@@ -30,13 +30,20 @@ On the original Game Boy the schemes are
 shades of grey. As in Makebook's reader, the text starts a pixel in from
 the left edge of the screen.
 
+**Links** (`~g{name}...~/g` to a `~t{name}`) are underlined. A starts
+choosing one, the first on screen shown light on dark; Down and Right
+choose the next, Up and Left the one before, scrolling a line past the
+last or first. A follows it and B stops choosing. B in the text goes back
+to where you followed a link, bookmark or the index from (up to 8 places).
+A link's part on each line counts as one, as on the GBA reader. GB books
+have no music, so play links (`~p`) are plain text.
+
 **Bookmarks** (Start) lists up to 20 places in the book, in order, each
 with the start of its line and how far through the book it is. If the
 book marks an index (`~i`, such as a table of contents), a row goes to it;
-the next row adds a bookmark where you are. A goes to a bookmark, Select
-deletes it, and B or Start closes the list. After going to a bookmark or
-the index, a "Go back" row at the top of the list returns to where you
-were. (On the GBA reader B does that, but here B is the bar's button.)
+the next row adds a bookmark where you are. A goes to a bookmark (B in
+the text then comes back), Select deletes it, and B or Start closes the
+list.
 
 **Settings** (Select): colour scheme, the bar, the scroll setting, and
 whether to show the opening screens (splash screens and cover) or go
@@ -65,7 +72,8 @@ The ROM is 32 KB (two banks), so a book's text starts at bank 2; it is
 marked by `makebook-rs gb 2` at 0x160. The builder writes fields of ours
 after it: the index line (`~i`) + 1, or 0, at 0x170 (u32 LE); the first
 splash screen's bank (u16 LE) at 0x174 and how many there are at 0x176;
-and from 0x180 the scroll bar's four labels, each a length and its bytes as in a
+the link table's first bank and the number of links (u16 LE each) at
+0x178; and from 0x180 the scroll bar's four labels, each a length and its bytes as in a
 line, or a 0 for the reader's English. The labels' characters are glyphs
 of the book like any other, taken from the fallback fonts (Unifont) when
 the book's font lacks them; a fallback glyph that would lose rows on the
@@ -128,6 +136,14 @@ top half's tiles to VRAM bank 0 and the bottom half's to bank 1, with a
 palette of greys. Afterwards it sets VRAM up for the text again. While the
 LCD is off there are no vertical blanks, so a timer interrupt (about 64
 times a second) reads the keys then.
+
+Links are marked in the lines as on the GBA (`04 01` and the link's
+number, big-endian, then `04 00` at its end; a link that runs on to the
+next line starts again there). The link table follows the glyphs and
+splash screens, 4096 targets (u32 LE lines, 0xFFFFFFFF for a missing
+target) to a bank. While a page is drawn, each link's part is underlined,
+counted, and the chosen one noted, so it is inverted once the lines are
+drawn.
 
 The bookmarks and settings screens are drawn into the same copy. Bookmarks
 are kept in the cartridge's RAM (WRAM has no room for them) and read from
