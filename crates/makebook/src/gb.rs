@@ -24,10 +24,18 @@ const MARKER: &[u8; 15] = b"makebook-rs gb ";
 /// From version 2, the reader takes fields of ours here: the index line
 /// (`~i`) + 1, or 0, u32 LE.
 const INDEX_AT: usize = 0x170;
+/// ... the first splash screen's bank (u16 LE) and how many there are ...
+const SPLASH_AT: usize = 0x174;
 /// ... and the scroll bar's labels here, each a length and its bytes as in
 /// a line (none: a 0, for the reader's English).
 const LABELS_AT: usize = 0x180;
 const LABELS_LEN: usize = 0x80;
+/// A splash screen in its bank: frames to show it (u16 LE, 0: until a
+/// button), 14 zeros, then the screen's 360 tiles (2 bits a pixel) in the
+/// reader's order: the top half's 180, column by column, then the bottom
+/// half's. Two to a bank.
+const SPLASH_TILES: usize = 360 * 16;
+const SPLASH_LEN: usize = 16 + SPLASH_TILES;
 
 /// Whether a GB ROM is this project's reader (or a book built on it).
 pub fn is_ours(rom: &[u8]) -> bool {
@@ -168,6 +176,64 @@ fn bar_labels(layout: &mut crate::gba::build::Layout<'_>, font: &Font, opts: &Op
         layout.warnings.push(format!("the scroll bar's labels may not fit: {need} pixels of 160 with all four shown"));
     }
     Ok(out)
+}
+
+/// A splash screen as the reader takes it (see `SPLASH_LEN`): the picture
+/// centred on black, in four greys (dithered).
+fn splash_screen(s: &crate::gba::build::Splash) -> Vec<u8> {
+    const W: usize = 160;
+    const H: usize = 144;
+    let img = &s.image;
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (x0, y0) = ((W - w.min(W)) / 2, (H - h.min(H)) / 2);
+    // Lightness 0-255, then 0 (white) to 3 (black), spreading the error
+    // (Floyd–Steinberg).
+    let mut light = vec![0f32; W * H];
+    for y in 0..h.min(H) {
+        for x in 0..w.min(W) {
+            let (r, g, b) = img.rgb[y * w + x];
+            light[(y0 + y) * W + x0 + x] = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+        }
+    }
+    let mut shade = vec![0u8; W * H];
+    for y in 0..H {
+        for x in 0..W {
+            let v = light[y * W + x].clamp(0.0, 255.0);
+            let level = ((255.0 - v) / 85.0).round().clamp(0.0, 3.0);
+            shade[y * W + x] = level as u8;
+            let err = v - (255.0 - level * 85.0);
+            let mut spread = |dx: isize, dy: usize, k: f32| {
+                let nx = x as isize + dx;
+                if (0..W as isize).contains(&nx) && y + dy < H {
+                    light[(y + dy) * W + nx as usize] += err * k;
+                }
+            };
+            spread(1, 0, 7.0 / 16.0);
+            spread(-1, 1, 3.0 / 16.0);
+            spread(0, 1, 5.0 / 16.0);
+            spread(1, 1, 1.0 / 16.0);
+        }
+    }
+    let mut out = vec![0u8; 16];
+    out[..2].copy_from_slice(&s.frames.to_le_bytes());
+    for half in 0..2 {
+        for col in 0..20 {
+            for row in 0..9 {
+                for py in 0..8 {
+                    let y = half * 72 + row * 8 + py;
+                    let (mut p0, mut p1) = (0u8, 0u8);
+                    for px in 0..8 {
+                        let v = shade[y * W + col * 8 + px];
+                        p0 |= (v & 1) << (7 - px);
+                        p1 |= (v >> 1) << (7 - px);
+                    }
+                    out.extend([p0, p1]);
+                }
+            }
+        }
+    }
+    debug_assert_eq!(out.len(), SPLASH_LEN);
+    out
 }
 
 /// One sector record.
@@ -312,6 +378,9 @@ pub struct Options {
     pub scroll_labels: Option<[String; 4]>,
     /// Makebook's "Splash Count" (header 0x15B), 0–9.
     pub splash_count: u8,
+    /// Pictures shown in turn when the book starts, before its cover, each
+    /// at most 160×144, in four greys. This project's reader only.
+    pub splashes: Vec<crate::gba::build::Splash>,
     /// How the text is laid out: see
     /// [`crate::gba::build::Options::writing`].
     pub writing: crate::Writing,
@@ -334,6 +403,7 @@ impl Default for Options {
             scroll_language: 0,
             scroll_labels: None,
             splash_count: 3,
+            splashes: Vec::new(),
             writing: crate::Writing::Western,
             typesetting: Default::default(),
         }
@@ -497,6 +567,17 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             template.len()
         )));
     }
+    if !opts.splashes.is_empty() && our_version(template) < 2 {
+        return Err(Error::Unsupported("splash screens need this project's GB reader, not Makebook's template".into()));
+    }
+    if opts.splashes.len() > 255 {
+        return Err(Error::Format("at most 255 splash screens".into()));
+    }
+    for s in &opts.splashes {
+        if s.image.width > 160 || s.image.height > 144 {
+            return Err(Error::Format(format!("a splash screen is {}×{}; the GB screen is 160×144", s.image.width, s.image.height)));
+        }
+    }
     let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true, opts.writing, &opts.typesetting, Default::default())?;
     let titles = [encode_row(&mut layout.glyphs, &opts.title1)?, encode_row(&mut layout.glyphs, &opts.title2)?];
     let labels = if our_version(template) >= 2 { bar_labels(&mut layout, font, opts)? } else { Vec::new() };
@@ -573,6 +654,22 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
         buf[..part.len()].copy_from_slice(part);
         rom.extend(buf);
     }
+    // Splash screens, two to a bank, skipping banks that are multiples of
+    // 0x20 as the glyphs do.
+    let mut splash_bank = 0;
+    for pair in opts.splashes.chunks(2) {
+        if (rom.len() / BANK) % 0x20 == 0 {
+            rom.extend(vec![0u8; BANK]);
+        }
+        if splash_bank == 0 {
+            splash_bank = rom.len() / BANK;
+        }
+        let mut buf = vec![0u8; BANK];
+        for (i, s) in pair.iter().enumerate() {
+            buf[i * SPLASH_LEN..(i + 1) * SPLASH_LEN].copy_from_slice(&splash_screen(s));
+        }
+        rom.extend(buf);
+    }
     rom.resize((rom.len() / BANK).next_power_of_two() * BANK, 0);
     if rom.len() > MAX_BANKS * BANK {
         return Err(Error::Format("the book doesn't fit in 8 MB".into()));
@@ -602,6 +699,8 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     rom[0x15C..0x160].copy_from_slice(&filler.line.to_le_bytes());
     if our_version(&rom) >= 2 {
         rom[INDEX_AT..INDEX_AT + 4].copy_from_slice(&layout.index_line.map_or(0, |l| l + 1).to_le_bytes());
+        rom[SPLASH_AT..SPLASH_AT + 2].copy_from_slice(&(splash_bank as u16).to_le_bytes());
+        rom[SPLASH_AT + 2] = opts.splashes.len() as u8;
         rom[LABELS_AT..LABELS_AT + LABELS_LEN].fill(0);
         rom[LABELS_AT..LABELS_AT + labels.len()].copy_from_slice(&labels);
     }

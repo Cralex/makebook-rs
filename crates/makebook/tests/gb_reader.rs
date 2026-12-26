@@ -68,3 +68,40 @@ fn the_scroll_bar_labels_are_written_for_the_reader() {
     assert_eq!(russian[0], 0);
     assert!(warnings.iter().any(|w| w.contains("scroll bar")), "{warnings:?}");
 }
+
+#[test]
+fn splash_screens_are_stored_as_tiles_for_the_reader() {
+    use makebook::gba::build::Splash;
+    use makebook::image::Image;
+    // White, 8 pixels square, in the middle of a black screen.
+    let white = Image { width: 8, height: 8, rgb: vec![(255, 255, 255); 64] };
+    let opts = Options {
+        title1: "Title".into(),
+        title2: "Author".into(),
+        splashes: vec![Splash { image: white.clone(), frames: 90 }; 3],
+        ..Options::default()
+    };
+    let built = gb::build(READER, &font(), "Text.\n", &opts).unwrap();
+    let rom = &built.rom;
+    let bank = usize::from(u16::from_le_bytes([rom[0x174], rom[0x175]]));
+    assert_eq!(rom[0x176], 3);
+    let len = 16 + 360 * 16;
+    for i in 0..3 {
+        let at = (bank + i / 2) * BANK + (i % 2) * len;
+        assert_eq!(&rom[at..at + 2], &90u16.to_le_bytes(), "frames");
+        let tiles = &rom[at + 16..at + len];
+        // Black is colour 3 (both planes set); the picture covers x 76-83,
+        // y 68-75: tiles in columns 9 and 10, across the halves.
+        assert_eq!(&tiles[..16], &[0xFF; 16], "a black tile");
+        let tile = |half: usize, col: usize, row: usize| &tiles[(half * 180 + col * 9 + row) * 16..][..16];
+        // Column 9, the top half's last row (y 64-71): rows 4-7 white at
+        // x 76-79 (bits 3-0 clear).
+        assert_eq!(tile(0, 9, 8)[8..], [0xF0; 8]);
+        // Column 10, the bottom half's first row (y 72-79): rows 0-3 white
+        // at x 80-83.
+        assert_eq!(tile(1, 10, 0)[..8], [0x0F; 8]);
+    }
+    // Not on Makebook's reader.
+    let template = vec![0u8; 0x20000];
+    assert!(gb::build(&template, &font(), "Text.\n", &opts).is_err());
+}

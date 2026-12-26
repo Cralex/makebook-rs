@@ -18,7 +18,9 @@ below.
 | Select | settings |
 
 Up and Down repeat while held. Chap and Vol appear only in books with
-chapters (`~c`) or volumes (`~v`). The book opens on its cover (the title
+chapters (`~c`) or volumes (`~v`). The book shows its splash screens
+(`--splash`: pictures of up to 160×144, centred on black, in four greys),
+each until a button or for `--splash-seconds`, then its cover (the title
 and author rows, centred): any button moves on. The bar at the bottom shows
 the scroll settings, the chosen one marked, and how far through the book
 the bottom of the screen is. Its labels follow `--scroll-language` (in
@@ -37,14 +39,16 @@ the index, a "Go back" row at the top of the list returns to where you
 were. (On the GBA reader B does that, but here B is the bar's button.)
 
 **Settings** (Select): colour scheme, the bar, the scroll setting, and
-whether the book opens on its cover or straight on the text. Up and Down
+whether to show the opening screens (splash screens and cover) or go
+straight to the text. Up and Down
 choose, Left and Right (or A) change, and B or Select closes.
 
 The reader saves the position and settings in the cartridge's RAM about
 1.5 seconds after they change, and bookmarks as soon as they change, and
 takes them back when the same book starts again. The save is at the start
 of RAM: 16 bytes of `MBG2`, the book's checksum and line count, the top
-line, the scroll setting, scheme, bar and whether to skip the cover; then
+line, the scroll setting, scheme, bar and whether to skip the opening
+screens; then
 the number of bookmarks (at 0x10), and from 0x20 the bookmarks, 32 bytes
 each: the line, its percentage, and the start of its text (a length and up
 to 26 bytes of the stored line). Saves from the first version (`MBG1`,
@@ -59,8 +63,9 @@ changing the reader needs RGBDS.
 
 The ROM is 32 KB (two banks), so a book's text starts at bank 2; it is
 marked by `makebook-rs gb 2` at 0x160. The builder writes fields of ours
-after it: the index line (`~i`) + 1, or 0, at 0x170 (u32 LE), and from
-0x180 the scroll bar's four labels, each a length and its bytes as in a
+after it: the index line (`~i`) + 1, or 0, at 0x170 (u32 LE); the first
+splash screen's bank (u16 LE) at 0x174 and how many there are at 0x176;
+and from 0x180 the scroll bar's four labels, each a length and its bytes as in a
 line, or a 0 for the reader's English. The labels' characters are glyphs
 of the book like any other, taken from the fallback fonts (Unifont) when
 the book's font lacks them; a fallback glyph that would lose rows on the
@@ -113,6 +118,17 @@ takes about 8 frames (0.13 seconds) on a Game Boy Color and 12 (0.2
 seconds) on the original Game Boy. Of that, drawing the glyphs is about
 half.
 
+Splash screens are kept two to a bank after the glyphs, each 16 bytes (its
+frames to show, u16 LE, 0 to wait for a button) and then the screen's 360
+tiles at two bits a pixel, in the order the reader's map uses: the top
+half's 180 column by column, then the bottom half's. The reader loads one
+with the LCD off, so it appears all at once: on the original Game Boy into
+the text's tiles (both planes) with four greys, on a Game Boy Color the
+top half's tiles to VRAM bank 0 and the bottom half's to bank 1, with a
+palette of greys. Afterwards it sets VRAM up for the text again. While the
+LCD is off there are no vertical blanks, so a timer interrupt (about 64
+times a second) reads the keys then.
+
 The bookmarks and settings screens are drawn into the same copy. Bookmarks
 are kept in the cartridge's RAM (WRAM has no room for them) and read from
 there a row at a time. Moving the chosen row between bookmarks only
@@ -134,6 +150,5 @@ cartridge's RAM between runs, for checking what the reader saves.
 
 - Faster drawing when the page wasn't drawn ahead: lines are decoded and
   glyphs set up one at a time.
-- Splash screens.
 - Checking the scroll bar's words with speakers of each language (they
   are short forms of Line, Page, Chapter and Volume).

@@ -51,7 +51,8 @@ Early work. What works today:
 - A GB reader of its own (early; see [docs/reader-gb.md](docs/reader-gb.md)):
   `--gb` builds a GB book on it, in the built-in fonts, with no Makebook
   files. It reads text, chapters and volumes, with four colour schemes,
-  bookmarks and settings, and saves your place.
+  bookmarks and settings, splash screens, the scroll bar in Makebook's
+  languages, and saves your place.
 - Right-to-left text (Hebrew and Arabic), laid out as Makebook does:
   lines reversed and right-aligned, Arabic letters shaped.
 - CJK text (Japanese, Chinese and Korean), laid out as Makebook does: lines
@@ -89,8 +90,8 @@ Planned:
 
 1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-2. Finish the GB reader: splash screens, and an 8-pixel font for
-   Makebook-sized GB text.
+2. An 8-pixel font for Makebook-sized GB text on this project's GB
+   reader.
 3. Accept more picture files than Makebook does (GB pictures of any width or
    height, other BMP types, converting colour to 1 bit), as an option beside
    Makebook's checks.

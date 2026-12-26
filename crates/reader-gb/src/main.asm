@@ -25,6 +25,8 @@
 
 DEF rP1    EQU $FF00
 DEF rIF    EQU $FF0F
+DEF rTMA   EQU $FF06
+DEF rTAC   EQU $FF07
 DEF rLCDC  EQU $FF40
 DEF rSTAT  EQU $FF41
 DEF rLY    EQU $FF44
@@ -86,7 +88,10 @@ DEF H_GLYPH_BANK EQU $0155
 DEF H_LINES EQU $015C
 DEF H_CHECKSUM EQU $014E
 DEF H_INDEX EQU $0170         ; ours: the index line (`~i`) + 1, or 0
+DEF H_SPLASH_BANK EQU $0174   ; ours: the first splash screen's bank
+DEF H_SPLASH_COUNT EQU $0176  ; ... and how many
 DEF H_LABELS EQU $0180        ; ours: the scroll bar's labels, or 0
+DEF SPLASH_LEN EQU 16 + 2 * SCREEN_TILES * 16 ; frames, then the tiles
 
 DEF RECORD_LEN EQU 14       ; a sector record
 DEF REC_OFFSET EQU 2
@@ -100,6 +105,7 @@ DEF SCREEN_COVER EQU 0
 DEF SCREEN_TEXT EQU 1
 DEF SCREEN_MARKS EQU 2        ; the bookmarks list (Start)
 DEF SCREEN_SETTINGS EQU 3     ; Select
+DEF SCREEN_SPLASH EQU 4       ; splash screen wSplash
 
 DEF ROW_BACK EQU 0            ; rows of the bookmarks list
 DEF ROW_INDEX EQU 1
@@ -137,6 +143,9 @@ SECTION "vblank", ROM0[$0040]
 SECTION "stat", ROM0[$0048]
     jp Stat
 
+SECTION "timer", ROM0[$0050]
+    jp Timer
+
 SECTION "entry", ROM0[$0100]
     nop
     jp Start
@@ -161,10 +170,50 @@ VBlank:
     ; presses go in a queue for the main loop (see TakeKey).
     push bc
     push hl
+    ld hl, hTimer           ; a splash screen's time
+    ld a, [hl+]
+    or [hl]
+    jr z, .timed
+    dec hl
+    ld a, [hl]
+    sub 1
+    ld [hl+], a
+    ld a, [hl]
+    sbc 0
+    ld [hl-], a
+    or [hl]
+    jr nz, .timed
+    ld a, 1
+    ldh [hTimeUp], a
+.timed:
+    call QueueKeys
+    pop hl
+    pop bc
+    pop af
+    reti
+
+; About 64 times a second: the keys, while the LCD is off (no vertical
+; blanks), as when a splash screen loads.
+Timer:
+    push af
+    ldh a, [rLCDC]
+    bit 7, a
+    jr nz, .on
+    push bc
+    push hl
+    call QueueKeys
+    pop hl
+    pop bc
+.on:
+    pop af
+    reti
+
+; QueueKeys: read the keys and queue the presses (see TakeKey).
+QueueKeys:
     call ReadKeys
     ld a, [wPressed]
     and a
-    jr z, .keys
+    ret z
     ld b, a
     ldh a, [hQueuedKeys]
     or b
@@ -176,7 +225,7 @@ VBlank:
     ld l, a
     ldh a, [hQueueOut]
     cp l
-    jr z, .keys             ; full
+    ret z                   ; full
     ld a, l
     ldh [hQueueIn], a
     ld a, c
@@ -184,11 +233,7 @@ VBlank:
     ld c, a
     ld a, b
     ldh [c], a
-.keys:
-    pop hl
-    pop bc
-    pop af
-    reti
+    ret
 
 ; At line 71: switch the tile data area in its HBlank, for line 72 on (on
 ; the original Game Boy only).
@@ -244,23 +289,8 @@ Start:
     xor a
     ldh [rLCDC], a
 
-    ; Clear VRAM (both banks on a Game Boy Color) and WRAM.
-    ld hl, $8000
-    ld bc, $2000
-    xor a
-    call Fill
-    ldh a, [hIsCGB]
-    and a
-    jr z, .vram
-    ld a, 1
-    ldh [rVBK], a
-    ld hl, $8000
-    ld bc, $2000
-    xor a
-    call Fill
-    xor a
-    ldh [rVBK], a
-.vram:
+    ; Clear VRAM and WRAM.
+    call ClearVram
     ld hl, $C000
     ld bc, $1F00
     xor a
@@ -279,10 +309,26 @@ Start:
     call Layout
     call ApplyScheme
 
-    ld a, [wSkipCover]      ; SCREEN_COVER, or straight to the text
+    ; The splash screens, the cover, or straight to the text.
+    ld a, [wSkipCover]
+    and a
+    ld a, SCREEN_TEXT
+    jr nz, .screen
+    ld a, [H_SPLASH_COUNT]
+    and a
+    ld a, SCREEN_COVER
+    jr z, .screen
+    ld a, SCREEN_SPLASH
+.screen:
     ld [wScreen], a
+    cp SCREEN_SPLASH
+    jr nz, .render
+    call LoadSplash
+    jr .shown
+.render:
     call Render
     call Present            ; the LCD is off: no waiting
+.shown:
 
     ld a, SPLIT_Y - 1
     ldh [rLYC], a
@@ -292,11 +338,22 @@ Start:
     ldh [rLCDC], a
     xor a
     ldh [rIF], a
+    ; The timer: 4096 Hz (8192 at double speed), overflowing about 64
+    ; times a second.
     ldh a, [hIsCGB]
     and a
-    ld a, %00000011         ; VBlank, STAT
+    ld a, 256 - 64
+    jr z, .tma
+    ld a, 256 - 128
+.tma:
+    ldh [rTMA], a
+    ld a, %100
+    ldh [rTAC], a
+    ldh a, [hIsCGB]
+    and a
+    ld a, %00000111         ; VBlank, STAT, timer
     jr z, .interrupts
-    ld a, %00000001         ; VBlank: no switch at line 72
+    ld a, %00000101         ; VBlank, timer: no switch at line 72
 .interrupts:
     ldh [rIE], a
     ei
@@ -308,6 +365,7 @@ MainLoop:
     call TakeKey
 .key:
     call HandleKeys
+    call SplashTime
     ld a, [wDirty]
     and a
     jr z, .drawn
@@ -315,6 +373,22 @@ MainLoop:
     jr z, .moved
     xor a
     ld [wDirty], a
+    ld a, [wScreen]
+    cp SCREEN_SPLASH
+    jr nz, .notsplash
+    call LoadSplash
+    jr .drawn
+.notsplash:
+    ld a, [wSplashMode]     ; from the splash screens: the text's layout
+    and a
+    jr z, .text
+    call LeaveSplash
+    call Render
+    call Present
+    ldh a, [hLCDC]
+    ldh [rLCDC], a
+    jr .drawn
+.text:
     call ShowReady
     jr c, .drawn
     call Render
@@ -330,7 +404,7 @@ MainLoop:
     call Present
     jr .drawn
 
-; TakeKey: wPressed = the next presses from the queue, or 0 (and z).
+; TakeKey: wTaken = the next presses from the queue, or 0 (and z).
 TakeKey:
     di
     ldh a, [hQueueOut]
@@ -342,7 +416,7 @@ TakeKey:
     add LOW(hQueue)
     ld c, a
     ldh a, [c]
-    ld [wPressed], a
+    ld [wTaken], a
     ld a, b
     inc a
     and QUEUE_LEN - 1
@@ -354,13 +428,13 @@ TakeKey:
     xor a                   ; none left
     ldh [hQueuedKeys], a
 .more:
-    ld a, [wPressed]
+    ld a, [wTaken]
     and a
     ei
     ret
 .none:
     xor a
-    ld [wPressed], a
+    ld [wTaken], a
     ei
     ret
 
@@ -1275,11 +1349,13 @@ ReadKeys:
     ret
 
 HandleKeys:
-    ld a, [wPressed]
+    ld a, [wTaken]
     and a
     ret z
     ld b, a
     ld a, [wScreen]
+    cp SCREEN_SPLASH
+    jp z, NextSplash
     cp SCREEN_COVER
     jr nz, .notcover
     ld a, SCREEN_TEXT
@@ -2537,6 +2613,182 @@ Dma:
     ldh [rHDMA5], a
     ret
 
+; ---- Splash screens
+
+; ClearVram: clear VRAM (both banks on a Game Boy Color), the LCD off.
+ClearVram:
+    ld hl, $8000
+    ld bc, $2000
+    xor a
+    call Fill
+    ldh a, [hIsCGB]
+    and a
+    ret z
+    ld a, 1
+    ldh [rVBK], a
+    ld hl, $8000
+    ld bc, $2000
+    xor a
+    call Fill
+    xor a
+    ldh [rVBK], a
+    ret
+
+; LcdOff: turn the LCD off, if it is on: the vertical blank's interrupt
+; sets LCDC from hLCDC, so that does it.
+LcdOff:
+    ldh a, [rLCDC]
+    bit 7, a
+    ret z
+    xor a
+    ldh [hLCDC], a
+.wait:
+    ldh a, [rLCDC]
+    bit 7, a
+    jr nz, .wait
+    ret
+
+; LoadSplash: show splash screen wSplash all at once, loaded with the LCD
+; off, and start its time. Its 360 tiles have two bits a pixel: on the
+; original Game Boy they take the text's tiles (both planes) and four
+; greys; on a Game Boy Color the top half's take bank 0, the bottom half's
+; bank 1, with a palette of greys.
+LoadSplash:
+    call LcdOff
+    ld a, 1
+    ld [wSplashMode], a
+    ld a, [wSplash]         ; bank + n / 2, two to a bank
+    srl a
+    ld e, a
+    ld d, 0
+    ld hl, H_SPLASH_BANK
+    ld a, [hl+]
+    add e
+    ld e, a
+    ld a, [hl]
+    adc d
+    ld d, a
+    call SwitchBank
+    ld hl, $4000
+    ld a, [wSplash]
+    and 1
+    jr z, .first
+    ld hl, $4000 + SPLASH_LEN
+.first:
+    xor a
+    ldh [hTimeUp], a
+    ld a, [hl+]
+    ldh [hTimer], a
+    ld a, [hl]
+    ldh [hTimer + 1], a
+    ld de, 15
+    add hl, de              ; the tiles
+    ldh a, [hIsCGB]
+    and a
+    jr nz, .cgb
+    ld d, h
+    ld e, l
+    ld hl, VRAM_TOP
+    ld bc, SCREEN_TILES * 16
+    call Copy
+    ld hl, VRAM_LOW
+    ld bc, SCREEN_TILES * 16
+    call Copy
+    ld a, %11100100         ; white, light, dark, black
+    ldh [rBGP], a
+    jr .on
+.cgb:
+    ld de, VRAM_TOP
+    ld a, 128
+    call Dma
+    ld a, SCREEN_TILES - 128
+    call Dma
+    ld a, 1
+    ldh [rVBK], a
+    ld de, VRAM_TOP
+    ld a, 128
+    call Dma
+    ld a, SCREEN_TILES - 128
+    call Dma
+    ld hl, $9800            ; palette 2; the bottom half's tiles in bank 1
+    ld bc, 9 * 32
+    ld a, 2
+    call Fill
+    ld bc, 9 * 32
+    ld a, 2 | 8
+    call Fill
+    xor a
+    ldh [rVBK], a
+    ld a, $80 | 16          ; palette 2
+    ldh [rBCPS], a
+    ld hl, Greys
+    ld b, 8
+.grey:
+    ld a, [hl+]
+    ldh [rBCPD], a
+    dec b
+    jr nz, .grey
+.on:
+    xor a
+    ldh [hFront], a
+    ld a, LCDC_TOP
+    ldh [hLCDC], a
+    ldh [rLCDC], a
+    ret
+
+Greys:
+    rgb 255, 255, 255
+    rgb 168, 168, 168
+    rgb 84, 84, 84
+    rgb 0, 0, 0
+
+; LeaveSplash: back to the text's layout, the LCD left off for the caller
+; to draw the screen and turn it on.
+LeaveSplash:
+    call LcdOff
+    xor a
+    ld [wSplashMode], a
+    ldh [hReady], a
+    ldh [hTimer], a
+    ldh [hTimer + 1], a
+    ldh [hTimeUp], a
+    ldh [hFront], a
+    call ClearVram
+    call InitMap
+    call ApplyScheme
+    ld a, LCDC_TOP
+    ldh [hLCDC], a
+    ret
+
+; NextSplash: on to the next splash screen, or the cover after the last.
+NextSplash:
+    ld a, [wSplash]
+    inc a
+    ld b, a
+    ld a, [H_SPLASH_COUNT]
+    cp b
+    jr z, .cover
+    jr c, .cover
+    ld a, b
+    ld [wSplash], a
+    jp SetDirty
+.cover:
+    ld a, SCREEN_COVER
+    ld [wScreen], a
+    jp SetDirty
+
+; SplashTime: when a splash screen's time is up, the next.
+SplashTime:
+    ldh a, [hTimeUp]
+    and a
+    ret z
+    xor a
+    ldh [hTimeUp], a
+    ld a, [wScreen]
+    cp SCREEN_SPLASH
+    ret nz
+    jr NextSplash
+
 ; ---- Bookmarks and settings
 
 ; LoadIndex: the book's index line (`~i`), if it has one.
@@ -3591,7 +3843,7 @@ SettingLabels:
 .colours: db "Colours", 0
 .bar:     db "Bar", 0
 .scroll:  db "Scroll by", 0
-.cover:   db "Cover", 0
+.cover:   db "Opening screens", 0
 
 SchemeNames:
     dw .ink, .white, .sepia, .night
@@ -3835,7 +4087,8 @@ wDown: ds 1
 wFlag: ds 1
 wKeys: ds 1
 wHeld: ds 1
-wPressed: ds 1
+wPressed: ds 1              ; ReadKeys's (in the interrupts)
+wTaken: ds 1                ; TakeKey's, for HandleKeys
 wHeldFor: ds 1
 wRecBank: ds 2
 wRecPtr: ds 2
@@ -3889,6 +4142,8 @@ wRowMark: ds 1
 wRowH: ds 1
 wMenuBar: ds 1
 wNote: ds 2                 ; a message for the bottom bar, or 0
+wSplash: ds 1
+wSplashMode: ds 1           ; VRAM holds a splash screen
 
 SECTION "hram", HRAM
 hVBlank: ds 1
@@ -3914,3 +4169,5 @@ hOr1: ds 1
 hSrc: ds 2
 hBase: ds 2
 hRowOff: ds 1
+hTimer: ds 2                ; frames left of a splash screen (0: none)
+hTimeUp: ds 1

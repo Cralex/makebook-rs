@@ -93,9 +93,9 @@ struct BuildArgs {
     /// Make a GB book, on this project's GB reader (without --template)
     #[arg(long)]
     gb: bool,
-    /// A picture (PNG, BMP or JPEG, at most 240×160) to show when the book
-    /// starts; give it more than once for several, shown in turn. Needs
-    /// this project's reader
+    /// A picture (PNG, BMP or JPEG, at most 240×160, or 160×144 in four
+    /// greys for GB) to show when the book starts; give it more than once
+    /// for several, shown in turn. Needs this project's reader
     #[arg(long)]
     splash: Vec<PathBuf>,
     /// Seconds to show each --splash picture; 0 waits for a button
@@ -523,8 +523,17 @@ fn main() -> Result<()> {
                 (title.clone(), a.author.clone())
             };
             anyhow::ensure!(gb || a.scroll_labels.is_none(), "--scroll-labels is for this project's GB reader");
+            let splashes = a
+                .splash
+                .iter()
+                .map(|p| {
+                    Ok(makebook::gba::build::Splash {
+                        image: makebook::image::Image::open(p)?,
+                        frames: (a.splash_seconds * 60.0).round().clamp(0.0, 65535.0) as u16,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             if gb {
-                anyhow::ensure!(a.splash.is_empty(), "--splash is for this project's GBA reader");
                 let cart_title = a.cart_title.unwrap_or_else(|| {
                     let t: String = title.chars().take(13).collect();
                     format!("BR{t:<13}")
@@ -548,6 +557,7 @@ fn main() -> Result<()> {
                     scroll_language,
                     scroll_labels,
                     splash_count: a.splash_count,
+                    splashes,
                     writing,
                     typesetting,
                     indent,
@@ -600,16 +610,7 @@ fn main() -> Result<()> {
                 base_dir: a.input.parent().map(PathBuf::from).unwrap_or_default(),
                 instruments,
                 midi: if a.fix_midi { makebook::midi::Conversion::Fixed } else { makebook::midi::Conversion::Makebook },
-                splashes: a
-                    .splash
-                    .iter()
-                    .map(|p| {
-                        Ok(makebook::gba::build::Splash {
-                            image: makebook::image::Image::open(p)?,
-                            frames: (a.splash_seconds * 60.0).round().clamp(0.0, 65535.0) as u16,
-                        })
-                    })
-                    .collect::<Result<_>>()?,
+                splashes,
                 ..Default::default()
             };
             let built = makebook::gba::build::build(&template, &font, &source, &opts)?;
