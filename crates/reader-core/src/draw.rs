@@ -141,6 +141,11 @@ pub struct LinkSpan {
     pub x1: i32,
 }
 
+/// Letters start this far right of a line's left edge, leaving a pixel of
+/// paper between the text and the screen's edge, as Makebook's readers do.
+/// Pictures are not moved: the builder places them on the whole width.
+pub const TEXT_LEFT: i32 = 1;
+
 /// Draw stored line `line` with its top at `y`, `rows` pixel rows tall,
 /// after filling that band with the paper colour. `top_row` skips rows of
 /// the line (for a line cut by the top of the text area). Links are drawn
@@ -185,7 +190,7 @@ pub fn draw_line(
                     }
                     for dx in 0..16 {
                         if bits & (0x8000 >> dx) != 0 {
-                            f.set(x0 + pen + dx, y + r - top_row, colour);
+                            f.set(x0 + TEXT_LEFT + pen + dx, y + r - top_row, colour);
                         }
                     }
                 }
@@ -193,7 +198,7 @@ pub fn draw_line(
                     pen += g.width as i32;
                 }
                 if let Some(o) = open.as_mut() {
-                    o.x1 = pen;
+                    o.x1 = x0 + TEXT_LEFT + pen;
                 }
             }
             Item::Picture { picture, strip } => {
@@ -206,7 +211,8 @@ pub fn draw_line(
                 if let Some(o) = open.take() {
                     close(o, links);
                 }
-                open = Some(LinkSpan { n, song, x0: pen, x1: pen });
+                let x = x0 + TEXT_LEFT + pen;
+                open = Some(LinkSpan { n, song, x0: x, x1: x });
                 colour = s.link;
             }
             Item::LinkEnd => {

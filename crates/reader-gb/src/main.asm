@@ -64,6 +64,7 @@ DEF LCDC_TOP EQU $91        ; LCD on, tiles at $8000, map $9800, BG on
 DEF LCDC_LOW EQU $81        ; the same, tiles at $8800/$9000
 DEF LCDC_SECOND EQU $89     ; GBC: tiles at $8800/$9000, map $9C00
 DEF SCREEN_W EQU 160
+DEF TEXT_LEFT EQU 1           ; text lines start at x = 1
 DEF SCREEN_H EQU 144
 DEF SPLIT_Y EQU 72          ; first line of the bottom half
 DEF COLUMNS EQU 20
@@ -1375,7 +1376,7 @@ CgbSchemes:
 ; Render: draw the screen into wBuffer.
 Render:
     call ClearBuffer
-    xor a
+    ld a, TEXT_LEFT         ; a pixel of paper left of the text, as Makebook
     ld [wPenOffset], a
     ld a, [wScreen]
     cp SCREEN_COVER
@@ -1438,6 +1439,8 @@ Render:
     ld [wCount], a
     jr nz, .line
 .bar:
+    xor a
+    ld [wPenOffset], a
     ld a, [wBars]
     and a
     ret z

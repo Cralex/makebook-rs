@@ -20,7 +20,9 @@ yet" below for what is still to come.
 
 Up and Down repeat while held. Chap and Vol appear only in books with
 chapters (`~c`) or volumes (`~v`). The book shows its splash screens, then
-its cover (title and author): any button moves on.
+its cover (title and author): any button moves on. As in Makebook's
+reader, the text starts a pixel in from the left edge of the screen
+(pictures are where the book puts them).
 
 **Bookmarks** (Start) lists up to 20 places in the book, in order, each
 with the start of its line and how far through the book it is. If the

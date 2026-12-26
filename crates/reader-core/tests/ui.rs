@@ -158,3 +158,26 @@ fn the_index_is_first_in_the_bookmarks() {
     // Books without `~i` have no index row.
     assert_eq!(Book::new(&book()).index_line(), None);
 }
+
+#[test]
+fn text_starts_a_pixel_from_the_left_edge() {
+    let mut font = Font::new("test", 12);
+    for g in font.glyphs.iter_mut().skip(0x20).take(0x60) {
+        g.width = 5;
+        g.rows[4] = 0xF000;
+    }
+    let source: String = (1..=300).map(|n| format!("Line {n}\n\n")).collect();
+    let opts = Options { title: "Test".into(), indent: 0, ..Options::default() };
+    let rom = build(makebook::gba::READER, &font, &source, &opts).unwrap().rom;
+    let mut text = Box::new(Text::new());
+    let mut run = Run::new(&rom, &mut text, None);
+    run.keys(&[key::A]); // past the cover
+    // Every glyph has a 4-pixel bar on its row 4, so each line has ink at
+    // x = 1 and none at x = 0.
+    let column = |x: usize| (0..SCREEN_H as usize).map(|y| run.px[y * SCREEN_W as usize + x]).collect::<Vec<_>>();
+    let (edge, first) = (column(0), column(1));
+    let paper = run.px[SCREEN_W as usize * 30 + SCREEN_W as usize - 1];
+    let text_rows = (20..120).filter(|&y| first[y] != paper).count();
+    assert!(text_rows > 0, "no ink at x = 1");
+    assert!((20..120).all(|y| edge[y] == paper), "ink at x = 0");
+}

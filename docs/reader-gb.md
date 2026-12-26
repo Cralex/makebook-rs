@@ -20,7 +20,8 @@ chapters (`~c`) or volumes (`~v`). The book opens on its cover (the title
 and author rows, centred): any button moves on. The bar at the bottom shows
 the scroll settings, the chosen one marked, and how far through the book
 the bottom of the screen is. On the original Game Boy the schemes are
-shades of grey.
+shades of grey. As in Makebook's reader, the text starts a pixel in from
+the left edge of the screen.
 
 The reader saves the position and settings in the cartridge's RAM about
 1.5 seconds after they change, and takes them back when the same book
