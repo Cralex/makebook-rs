@@ -89,8 +89,8 @@ Planned:
 
 1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-2. Finish the GB reader: the scroll bar's languages, splash screens, and an
-   8-pixel font for Makebook-sized GB text.
+2. Finish the GB reader: splash screens, and an 8-pixel font for
+   Makebook-sized GB text.
 3. Accept more picture files than Makebook does (GB pictures of any width or
    height, other BMP types, converting colour to 1 bit), as an option beside
    Makebook's checks.

@@ -172,6 +172,11 @@ struct BuildArgs {
     /// Hebrew, Icons, ...) or its number
     #[arg(long, default_value = "English")]
     scroll_language: String,
+    /// The scroll bar's four labels on this project's GB reader, in place of
+    /// the language's: Line, Page, Chapter and Volume, separated by commas
+    /// (such as "Ligne,Page,Chap.,Vol.")
+    #[arg(long)]
+    scroll_labels: Option<String>,
     /// GB "Splash Count" (0-9; Makebook always writes 3)
     #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(0..=9))]
     splash_count: u8,
@@ -517,6 +522,7 @@ fn main() -> Result<()> {
             } else {
                 (title.clone(), a.author.clone())
             };
+            anyhow::ensure!(gb || a.scroll_labels.is_none(), "--scroll-labels is for this project's GB reader");
             if gb {
                 anyhow::ensure!(a.splash.is_empty(), "--splash is for this project's GBA reader");
                 let cart_title = a.cart_title.unwrap_or_else(|| {
@@ -524,12 +530,23 @@ fn main() -> Result<()> {
                     format!("BR{t:<13}")
                 });
                 anyhow::ensure!(cart_title.chars().count() <= 15, "a GB cartridge title must be at most 15 characters");
+                let scroll_labels = match &a.scroll_labels {
+                    Some(s) => {
+                        anyhow::ensure!(makebook::gb::is_ours(&template), "--scroll-labels is for this project's GB reader");
+                        let words: Vec<String> = s.split(',').map(str::to_string).collect();
+                        let words: [String; 4] = words.try_into().map_err(|_| anyhow::anyhow!("--scroll-labels takes four labels, separated by commas"))?;
+                        anyhow::ensure!(!words[0].is_empty(), "--scroll-labels: the first label is empty");
+                        Some(words)
+                    }
+                    None => None,
+                };
                 let defaults = makebook::gb::Options::default();
                 let opts = makebook::gb::Options {
                     cart_title,
                     title1: title_text,
                     title2: author_text,
                     scroll_language,
+                    scroll_labels,
                     splash_count: a.splash_count,
                     writing,
                     typesetting,

@@ -21,7 +21,10 @@ Up and Down repeat while held. Chap and Vol appear only in books with
 chapters (`~c`) or volumes (`~v`). The book opens on its cover (the title
 and author rows, centred): any button moves on. The bar at the bottom shows
 the scroll settings, the chosen one marked, and how far through the book
-the bottom of the screen is. On the original Game Boy the schemes are
+the bottom of the screen is. Its labels follow `--scroll-language` (in
+Finnish, German, Russian, Korean, icons and the rest of Makebook's list),
+or `--scroll-labels` gives your own four, such as `Ligne,Page,Chap.,Vol.`.
+On the original Game Boy the schemes are
 shades of grey. As in Makebook's reader, the text starts a pixel in from
 the left edge of the screen.
 
@@ -55,8 +58,14 @@ without bookmarks) still load.
 changing the reader needs RGBDS.
 
 The ROM is 32 KB (two banks), so a book's text starts at bank 2; it is
-marked by `makebook-rs gb 2` at 0x160, and the builder writes the index
-line (`~i`) + 1, or 0, at 0x170 (u32 LE). Otherwise books use the format
+marked by `makebook-rs gb 2` at 0x160. The builder writes fields of ours
+after it: the index line (`~i`) + 1, or 0, at 0x170 (u32 LE), and from
+0x180 the scroll bar's four labels, each a length and its bytes as in a
+line, or a 0 for the reader's English. The labels' characters are glyphs
+of the book like any other, taken from the fallback fonts (Unifont) when
+the book's font lacks them; a fallback glyph that would lose rows on the
+font's baseline (16-pixel CJK in a 10-pixel font) is kept whole, at the
+top, as the bar has room for it. Otherwise books use the format
 Makebook's GB reader reads (see "GB book ROMs" in
 [formats.md](formats.md)): the header fields at 0x150-0x15F, text banks
 of sectors of lines, and a glyph bank.
@@ -87,7 +96,8 @@ right into its own, and the bits shifted out into the next. The shifts come
 from tables (16 pages, made by the assembler), and each part is drawn down
 the glyph's rows by unrolled code. At the start the reader notes each
 glyph's extent (its rows with pixels, and its bytes ORed down the rows), so
-blank rows and parts are skipped.
+blank rows and parts are skipped. A glyph's rows are drawn down to the line
+height (at most 16), as the GBA reader does.
 
 While you read, the reader draws ahead the screen Down would show, or the
 text's first screen while the cover is shown. On a Game Boy Color it goes
@@ -124,5 +134,6 @@ cartridge's RAM between runs, for checking what the reader saves.
 
 - Faster drawing when the page wasn't drawn ahead: lines are decoded and
   glyphs set up one at a time.
-- Comparing with Makebook's GB reader (its scroll-bar languages, header
-  0x150, aren't used yet).
+- Splash screens.
+- Checking the scroll bar's words with speakers of each language (they
+  are short forms of Line, Page, Chapter and Volume).

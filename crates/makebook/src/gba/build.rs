@@ -433,6 +433,8 @@ pub(crate) struct Glyphs {
     index: HashMap<char, u8>,
     /// GB picture tiles by glyph number: 16 pixels wide, two bytes a row.
     pub tiles: HashMap<u8, [u8; 32]>,
+    /// Glyphs drawn here, not taken from a font (the GB scroll bar's icons).
+    pub drawn: HashMap<u8, crate::font::Glyph>,
 }
 
 impl Glyphs {
@@ -441,6 +443,15 @@ impl Glyphs {
         let n = self.next()?;
         self.extra.push(TILE);
         self.tiles.insert(n, bits);
+        out.extend([0x80, n]);
+        Ok(())
+    }
+
+    /// Number a glyph of its own (never shared).
+    pub fn drawn(&mut self, g: crate::font::Glyph, out: &mut Vec<u8>) -> Result<(), Error> {
+        let n = self.next()?;
+        self.extra.push(TILE);
+        self.drawn.insert(n, g);
         out.extend([0x80, n]);
         Ok(())
     }

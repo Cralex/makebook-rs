@@ -86,6 +86,7 @@ DEF H_GLYPH_BANK EQU $0155
 DEF H_LINES EQU $015C
 DEF H_CHECKSUM EQU $014E
 DEF H_INDEX EQU $0170         ; ours: the index line (`~i`) + 1, or 0
+DEF H_LABELS EQU $0180        ; ours: the scroll bar's labels, or 0
 
 DEF RECORD_LEN EQU 14       ; a sector record
 DEF REC_OFFSET EQU 2
@@ -144,6 +145,7 @@ SECTION "entry", ROM0[$0100]
 Marker:                     ; at $0160: tells the builder this is ours
     db "makebook-rs gb 2"
     ds 16, 0                ; fields of ours (the builder): H_INDEX
+    ds $80, 0               ; H_LABELS: each a length and its bytes
 
 ; ---- Interrupts
 
@@ -1550,15 +1552,8 @@ DrawBar:
     ld a, [wPenX]
     ld [wTmp], a
     ld a, [wBarMode]
-    add a
-    ld e, a
-    ld d, 0
     ld hl, ModeNames
-    add hl, de
-    ld a, [hl+]
-    ld h, [hl]
-    ld l, a
-    call DrawText
+    call DrawLabel
     ld a, [wMode]
     ld b, a
     ld a, [wBarMode]
@@ -1896,6 +1891,12 @@ ENDR
 ; rows have pixels, the first of them, and its left and right bytes ORed
 ; down the rows.
 ScanGlyphs:
+    ld a, [wLineHeight]     ; rows drawn: the line height, at most 16
+    cp 17
+    jr c, .rows
+    ld a, 16
+.rows:
+    ld [wGlyphRows], a
     call SelectGlyphs
     ld de, 0
 .glyph:
@@ -1910,7 +1911,7 @@ ScanGlyphs:
     xor a
     ld [wScanRow], a
     ld [wScanLast], a
-    ld a, [wFontHeight]
+    ld a, [wGlyphRows]
     and a
     jr z, .store
 .row:
@@ -1933,7 +1934,7 @@ ScanGlyphs:
     ld a, [wScanRow]
     ld [wScanTop], a
 .blank:
-    ld a, [wFontHeight]
+    ld a, [wGlyphRows]
     ld d, a
     ld a, [wScanRow]
     inc a
@@ -3293,6 +3294,79 @@ DrawMarkRow:
     ld [wClip], a
     ret
 
+; CopyLabel: wLine = scroll setting a's label from the book (nz), or z if
+; the book has none (English: the reader's own).
+CopyLabel:
+    ld c, a
+    ld hl, H_LABELS
+    ld a, [hl]
+    and a
+    ret z
+    inc c
+.find:
+    dec c
+    jr z, .copy
+    ld a, [hl]
+    inc a
+    add l
+    ld l, a
+    adc h
+    sub l
+    ld h, a
+    jr .find
+.copy:
+    ld d, h
+    ld e, l
+    ld a, [hl]
+    inc a
+    ld c, a
+    ld b, 0
+    ld hl, wLine
+    call Copy
+    or 1
+    ret
+
+; DrawLabel: scroll setting a's label at wPenX, the pen moved past it; the
+; English name from table hl if the book has no labels.
+DrawLabel:
+    push hl
+    push af
+    call CopyLabel
+    jr z, .english
+    pop af
+    pop hl
+    ld a, [wPenX]
+    ld [wPenOffset], a
+    call DrawLine
+    ld a, [wPenOffset]
+    ld b, a
+    ld a, [wPenX]
+    add b
+    ld [wPenX], a
+    xor a
+    ld [wPenOffset], a
+    ret
+.english:
+    pop af
+    pop hl
+    call Pick
+    jp DrawText
+
+; LabelWidth: a = the width of scroll setting a's label (as DrawLabel).
+LabelWidth:
+    push hl
+    push af
+    call CopyLabel
+    jr z, .english
+    pop af
+    pop hl
+    jp MeasureLine
+.english:
+    pop af
+    pop hl
+    call Pick
+    jp TextWidth
+
 ; -- Settings: Up and Down choose, Left and Right (or A) change.
 
 SettingsKeys:
@@ -3388,16 +3462,25 @@ RenderSettings:
     ld hl, SettingLabels
     call Pick
     call DrawText
+    ld a, [wRow]
+    cp 2
+    jr nz, .text
+    ld a, [wMode]           ; the scroll setting: the book's label
+    ld hl, ModeLongNames
+    call LabelWidth
+    call .valuex
+    ld a, [wMode]
+    ld hl, ModeLongNames
+    call DrawLabel
+    jr .drawn
+.text:
     call SettingValue
     push hl
     call TextWidth
-    ld b, a
-    ld a, SCREEN_W - 12
-    sub b
-    ld [wTmp], a
-    ld [wPenX], a
+    call .valuex
     pop hl
     call DrawText
+.drawn:
     ld a, [wSel]
     ld b, a
     ld a, [wRow]
@@ -3432,6 +3515,13 @@ RenderSettings:
     jp nz, .row
     ld hl, TextChange
     jp BottomBar
+.valuex:                    ; a value a wide ends 12 pixels from the edge
+    ld b, a
+    ld a, SCREEN_W - 12
+    sub b
+    ld [wTmp], a
+    ld [wPenX], a
+    ret
 
 ; SettingValue: hl = the text of setting wRow's value.
 SettingValue:
@@ -3728,6 +3818,7 @@ wTmp32: ds 4
 wAcc: ds 4
 wTmp: ds 2
 wFontHeight: ds 1
+wGlyphRows: ds 1
 wLineHeight: ds 1
 wBarHeight: ds 1
 wBarTop: ds 1

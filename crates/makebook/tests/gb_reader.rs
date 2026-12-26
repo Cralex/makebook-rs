@@ -44,3 +44,27 @@ fn the_index_line_is_written_for_the_reader() {
     let plain = gb::build(READER, &font(), "Text.\n", &opts).unwrap();
     assert_eq!(&plain.rom[0x170..0x174], &[0; 4]);
 }
+
+#[test]
+fn the_scroll_bar_labels_are_written_for_the_reader() {
+    let labels = |opts: &Options| {
+        let built = gb::build(READER, &font(), "Text.\n", opts).unwrap();
+        (built.rom[0x180..0x200].to_vec(), built.warnings)
+    };
+    let base = Options { title1: "Title".into(), title2: "Author".into(), ..Options::default() };
+    // English: the reader's own.
+    assert_eq!(labels(&base).0, [0; 0x80]);
+    // German: each a length and its text.
+    let (german, _) = labels(&Options { scroll_language: 2, ..base.clone() });
+    assert_eq!(&german[..22], b"\x05Zeile\x05Seite\x04Kap.\x04Band");
+    // Your own.
+    let custom = Options { scroll_labels: Some(["a".into(), "bb".into(), "c".into(), "d".into()]), ..base.clone() };
+    assert_eq!(&labels(&custom).0[..9], b"\x01a\x02bb\x01c\x01d");
+    // Icons: drawn glyphs, `80 n`.
+    let (icons, _) = labels(&Options { scroll_language: 18, ..base.clone() });
+    assert_eq!(&icons[..3], &[2, 0x80, 0]);
+    // Russian in a font without Cyrillic: English, with a warning.
+    let (russian, warnings) = labels(&Options { scroll_language: 15, ..base });
+    assert_eq!(russian[0], 0);
+    assert!(warnings.iter().any(|w| w.contains("scroll bar")), "{warnings:?}");
+}

@@ -24,6 +24,10 @@ const MARKER: &[u8; 15] = b"makebook-rs gb ";
 /// From version 2, the reader takes fields of ours here: the index line
 /// (`~i`) + 1, or 0, u32 LE.
 const INDEX_AT: usize = 0x170;
+/// ... and the scroll bar's labels here, each a length and its bytes as in
+/// a line (none: a 0, for the reader's English).
+const LABELS_AT: usize = 0x180;
+const LABELS_LEN: usize = 0x80;
 
 /// Whether a GB ROM is this project's reader (or a book built on it).
 pub fn is_ours(rom: &[u8]) -> bool {
@@ -55,6 +59,116 @@ pub const SCROLL_LANGUAGES: [&str; 21] = [
     "Portuguese", "Catalan", "Korean", "Chinese", "Polish", "Russian", "Greek", "Icelandic", "Icons", "Japanese",
     "Hebrew",
 ];
+
+/// The scroll bar's labels in each language, for this project's reader:
+/// Line, Page, Chapter, Volume. English is the reader's own. Hebrew is in
+/// visual order (reversed). Icons are drawn: see [`icon`].
+const SCROLL_LABELS: [[&str; 4]; 21] = [
+    ["Line", "Page", "Chap", "Vol"],
+    ["Rivi", "Sivu", "Luku", "Osa"],
+    ["Zeile", "Seite", "Kap.", "Band"],
+    ["Ligne", "Page", "Chap.", "Vol."],
+    ["Rad", "Sida", "Kap.", "Del"],
+    ["Riga", "Pag.", "Cap.", "Vol."],
+    ["Regel", "Pag.", "Hfst.", "Deel"],
+    ["Linje", "Side", "Kap.", "Bind"],
+    ["Linje", "Side", "Kap.", "Bind"],
+    ["Línea", "Pág.", "Cap.", "Vol."],
+    ["Linha", "Pág.", "Cap.", "Vol."],
+    ["Línia", "Pàg.", "Cap.", "Vol."],
+    ["줄", "쪽", "장", "권"],
+    ["行", "页", "章", "卷"],
+    ["Wiersz", "Str.", "Rozdz.", "Tom"],
+    ["Строка", "Стр.", "Гл.", "Том"],
+    ["Γραμμή", "Σελ.", "Κεφ.", "Τόμ."],
+    ["Lína", "Síða", "Kafli", "Bindi"],
+    ["", "", "", ""],
+    ["行", "頁", "章", "巻"],
+    ["הרוש", "דומע", "קרפ", "ךרכ"],
+];
+const ICONS: usize = 18;
+
+/// The Icons language's pictures, 7 rows standing on the font's baseline:
+/// a ruled line, a page, a bookmark, a stack of books.
+fn icon(n: usize, font: &Font) -> crate::font::Glyph {
+    const PICTURES: [[&str; 7]; 4] = [
+        ["", "", "#.....#", "#######", "#.....#", "", ""],
+        ["#####", "#...##", "#....#", "#....#", "#....#", "#....#", "######"],
+        ["#####", "#####", "#####", "#####", "#####", "##.##", "#...#"],
+        ["#######", "#.....#", "#######", "#.....#", "#######", "#.....#", "#######"],
+    ];
+    let bottom = usize::from(crate::style::baseline(font).unwrap_or(font.height.saturating_sub(2)).max(6)).min(15);
+    let mut g = crate::font::Glyph { width: 9, ..Default::default() };
+    for (i, row) in PICTURES[n].iter().enumerate() {
+        let bits = row.bytes().enumerate().filter(|&(_, c)| c == b'#').fold(0u16, |a, (x, _)| a | (0x8000 >> x));
+        g.rows[bottom + i - 6] = bits;
+    }
+    g
+}
+
+/// The scroll bar's labels for this project's reader (`LABELS_AT`): the
+/// language's, or `custom`; none for English. Falls back to English, with
+/// a warning, when the fonts lack a character.
+fn bar_labels(layout: &mut crate::gba::build::Layout<'_>, font: &Font, opts: &Options) -> Result<Vec<u8>, Error> {
+    let lang = usize::from(opts.scroll_language);
+    let words: Vec<String> = match &opts.scroll_labels {
+        Some(custom) => custom.to_vec(),
+        None if lang == 0 || lang >= SCROLL_LABELS.len() => return Ok(vec![0]),
+        None => SCROLL_LABELS[lang].iter().map(|w| w.to_string()).collect(),
+    };
+    let fonts = crate::style::Fonts::new(font, &opts.typesetting);
+    let has = |c: char| c == ' ' || fonts.base_glyph(c).is_some();
+    if opts.scroll_labels.is_some() || lang != ICONS {
+        if let Some(c) = words.iter().flat_map(|w| w.chars()).find(|&c| !has(c)) {
+            layout.warnings.push(format!("no font has {c:?} for the scroll bar's labels: they are in English"));
+            return Ok(vec![0]);
+        }
+    }
+    let mut out = Vec::new();
+    let mut width = 0u32;
+    for (n, w) in words.iter().enumerate() {
+        let mut bytes = Vec::new();
+        if opts.scroll_labels.is_none() && lang == ICONS {
+            let g = icon(n, font);
+            width += u32::from(g.width);
+            layout.glyphs.drawn(g, &mut bytes)?;
+        } else {
+            for c in w.chars() {
+                // A fallback glyph moved onto the font's baseline can lose
+                // its top rows (16-pixel CJK in a 10-pixel font): take it
+                // as it is, moved to the top, as the bar has room for it.
+                let whole = fonts
+                    .cut_off(c)
+                    .then(|| opts.typesetting.fallback_fonts.iter().find_map(|f| f.glyph(c).filter(|g| g.rows.iter().any(|&r| r != 0)).copied()))
+                    .flatten();
+                match whole {
+                    Some(mut g) => {
+                        let top = g.rows.iter().position(|&r| r != 0).unwrap_or(0);
+                        g.rows.rotate_left(top);
+                        width += u32::from(g.width);
+                        layout.glyphs.drawn(g, &mut bytes)?;
+                    }
+                    None => {
+                        width += u32::from(fonts.glyph(c).width);
+                        layout.glyphs.encode(c, &mut bytes)?;
+                    }
+                }
+            }
+        }
+        out.push(bytes.len() as u8);
+        out.extend(bytes);
+    }
+    if out.len() > LABELS_LEN || out[0] == 0 {
+        return Err(Error::Format("the scroll bar's labels are too long (or the first is empty)".into()));
+    }
+    // The bar: 3 pixels, each label and 6, then "100%" and 3.
+    let percent: u32 = "100%".chars().map(|c| u32::from(fonts.glyph(c).width)).sum();
+    let need = 3 + width + 6 * 4 + percent + 3;
+    if need > 160 {
+        layout.warnings.push(format!("the scroll bar's labels may not fit: {need} pixels of 160 with all four shown"));
+    }
+    Ok(out)
+}
 
 /// One sector record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +307,9 @@ pub struct Options {
     /// Language of the reader's scroll bar (header 0x150): see
     /// [`SCROLL_LANGUAGES`].
     pub scroll_language: u8,
+    /// The scroll bar's four labels (Line, Page, Chapter, Volume) on this
+    /// project's reader, in place of the language's.
+    pub scroll_labels: Option<[String; 4]>,
     /// Makebook's "Splash Count" (header 0x15B), 0–9.
     pub splash_count: u8,
     /// How the text is laid out: see
@@ -215,6 +332,7 @@ impl Default for Options {
             cart_type: 0x1B,
             ram_size: 0x01,
             scroll_language: 0,
+            scroll_labels: None,
             splash_count: 3,
             writing: crate::Writing::Western,
             typesetting: Default::default(),
@@ -381,6 +499,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     }
     let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true, opts.writing, &opts.typesetting, Default::default())?;
     let titles = [encode_row(&mut layout.glyphs, &opts.title1)?, encode_row(&mut layout.glyphs, &opts.title2)?];
+    let labels = if our_version(template) >= 2 { bar_labels(&mut layout, font, opts)? } else { Vec::new() };
 
     // Tokens as Makebook's line reader hands them out: markers before the
     // line they start.
@@ -431,12 +550,13 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     }
     let fonts = crate::style::Fonts::new(font, &opts.typesetting);
     for (n, &c) in layout.glyphs.extra.iter().enumerate() {
-        match layout.glyphs.tiles.get(&(n as u8)) {
-            Some(bits) => {
+        match (layout.glyphs.tiles.get(&(n as u8)), layout.glyphs.drawn.get(&(n as u8))) {
+            (Some(bits), _) => {
                 glyph_bytes.push(16);
                 glyph_bytes.extend(bits);
             }
-            None => glyph_bytes.extend(fonts.glyph(c).record()),
+            (None, Some(g)) => glyph_bytes.extend(g.record()),
+            (None, None) => glyph_bytes.extend(fonts.glyph(c).record()),
         }
     }
     let font_banks = glyph_bytes.len() / FONT_BANK_BYTES + 1;
@@ -482,6 +602,8 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     rom[0x15C..0x160].copy_from_slice(&filler.line.to_le_bytes());
     if our_version(&rom) >= 2 {
         rom[INDEX_AT..INDEX_AT + 4].copy_from_slice(&layout.index_line.map_or(0, |l| l + 1).to_le_bytes());
+        rom[LABELS_AT..LABELS_AT + LABELS_LEN].fill(0);
+        rom[LABELS_AT..LABELS_AT + labels.len()].copy_from_slice(&labels);
     }
     let sum = rom[0x134..0x14D].iter().fold(0x19u8, |a, &b| a.wrapping_add(b));
     rom[0x14D] = sum.wrapping_neg();
