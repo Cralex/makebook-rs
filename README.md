@@ -52,7 +52,8 @@ Early work. What works today:
   `--gb` builds a GB book on it, in the built-in fonts, with no Makebook
   files. It reads text, links, chapters and volumes, with four colour
   schemes, bookmarks and settings, splash screens, the scroll bar in
-  Makebook's languages, and saves your place.
+  Makebook's languages, and saves your place. It draws the pages before
+  and after the one shown ahead, so most page turns show at once.
 - Right-to-left text (Hebrew and Arabic), laid out as Makebook does:
   lines reversed and right-aligned, Arabic letters shaped.
 - CJK text (Japanese, Chinese and Korean), laid out as Makebook does: lines

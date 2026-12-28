@@ -100,9 +100,14 @@ so the schemes are palettes of two.
 - **Original Game Boy.** The background reaches only 256 tiles at a time,
   so a LYC interrupt switches the tile data area at line 72: the top half's
   tiles are at 0x8000-0x8B3F, the bottom half's at 0x8CC0-0x97FF (signed
-  tiles −52 to 127). Plane 0 of each is copied from the copy, a tile (8
-  rows) at the start of each HBlank: that takes at most 63 M-cycles of the
-  71 before the next line's mode 3.
+  tiles −52 to 127). Each tile has two planes, so there are two screens
+  here too: a page is copied into the plane not shown, a tile (8 rows) at
+  the start of each HBlank (at most 63 M-cycles of the 71 before the next
+  line's mode 3), and that plane is shown from the next frame by changing
+  the palette (showing plane 0, colours 0 and 2 are paper and 1 and 3 ink;
+  showing plane 1, colours 0 and 1 are paper). The bookmarks and settings
+  are copied straight onto the plane shown, which is quicker, as nothing is
+  drawn ahead for them.
 
 Glyphs are drawn a part at a time. A glyph's row is two bytes, and at a pen
 position of 8 × column + shift each byte goes into two columns: shifted
@@ -111,21 +116,31 @@ from tables (16 pages, made by the assembler), and each part is drawn down
 the glyph's rows by unrolled code. At the start the reader notes each
 glyph's extent (its rows with pixels, and its bytes ORed down the rows), so
 blank rows and parts are skipped. A glyph's rows are drawn down to the line
-height (at most 16), as the GBA reader does.
+height (at most 16), as the GBA reader does. Most glyphs take a shorter
+path: when all of a line is in one half of the screen, the line's place is
+worked out once, and a glyph whose pixels are in its left byte, and whose
+rows and the bytes they go to don't cross a 256-byte page, is ORed in by a
+loop that steps 8-bit registers.
 
-While you read, the reader draws ahead the screen Down would show, or the
-text's first screen while the cover is shown. On a Game Boy Color it goes
-to the screen not shown, on the original Game Boy to a second copy in WRAM.
-If the next screen asked for is that one, it is only shown, or copied. The
-keys are read in the vertical blank interrupt and queued, so no press is
-lost while a page is drawn; drawing ahead stops for any key but Down.
+A line is found by halving over the text banks (each starts with a sector
+record that gives its first line), then walking that bank's few sectors, so
+it takes as long anywhere in a book.
 
-A page turn takes about 3 frames (0.05 seconds) on a Game Boy Color and 4
-on the original Game Boy when it was drawn ahead; otherwise, as after Up or
-when keys come faster than pages can be drawn ahead, a full page of text
-takes about 8 frames (0.13 seconds) on a Game Boy Color and 12 (0.2
-seconds) on the original Game Boy. Of that, drawing the glyphs is about
-half.
+While you read, the reader draws ahead the screen Down would show (or the
+text's first screen while the cover is shown) on the screen not shown, and
+then the screen Up would show into a second copy in WRAM. If the next
+screen asked for is the first, it is only shown; if it is the second, it
+is copied to the screen not shown, which is then shown. The keys are read
+in the vertical blank interrupt and queued, so no press is lost while a
+page is drawn; drawing ahead stops for any key but the one it is drawing
+for.
+
+A page drawn ahead takes about 3 frames (0.05 seconds) to show after Down
+on either Game Boy, and 4 (Game Boy Color) or 5 (original Game Boy) after
+Up. Otherwise, as after a jump or when keys come faster than pages can be
+drawn ahead, a full page of text takes about 6 frames (0.1 seconds) on a
+Game Boy Color and 12 (0.2 seconds) on the original Game Boy, wherever it
+is in the book. Most of that is setting up and drawing the glyphs.
 
 Splash screens are kept two to a bank after the glyphs, each 16 bytes (its
 frames to show, u16 LE, 0 to wait for a button) and then the screen's 360
@@ -165,7 +180,7 @@ cartridge's RAM between runs, for checking what the reader saves.
 
 ## Not yet
 
-- Faster drawing when the page wasn't drawn ahead: lines are decoded and
-  glyphs set up one at a time.
+- Faster drawing still when the page wasn't drawn ahead: each glyph is set
+  up on its own, which costs more than drawing its rows.
 - Checking the scroll bar's words with speakers of each language (they
   are short forms of Line, Page, Chapter and Volume).

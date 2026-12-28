@@ -14,8 +14,9 @@
 ; a row: the first (bitplane 0) for the top half of the screen, the second
 ; (bitplane 1) for the bottom half.
 ;
-; On the original Game Boy the copy goes to the tiles on screen, plane 0 of
-; each, while the LCD allows it. On a Game Boy Color the copy is used as it
+; On the original Game Boy the copy goes to one plane of the tiles while the
+; LCD allows it: the screen is drawn into the plane not shown, which is then
+; shown by changing the palette, so there are two screens there too. On a Game Boy Color the copy is used as it
 ; is: 180 tiles, each shown twice, in the top half with a palette that shows
 ; plane 0 and in the bottom half with one that shows plane 1. So there is
 ; room for two screens: the page is copied by DMA to the one not shown, which
@@ -166,6 +167,8 @@ VBlank:
     push af
     ldh a, [hLCDC]
     ldh [rLCDC], a
+    ldh a, [hBGP]
+    ldh [rBGP], a
     ld a, 1
     ldh [hVBlank], a
     ; The keys, every frame even while a page is being drawn: each frame's
@@ -392,9 +395,20 @@ MainLoop:
     jr .drawn
 .text:
     call ShowReady
-    jr c, .drawn
+    jr c, .shown
+    call ShowPrev
+    jr c, .shown
     call Render
+    ld a, [wScreen]
+    cp SCREEN_MARKS
+    jr c, .page
+    call PresentList
+    jr .shown
+.page:
     call Present
+.shown:
+    xor a                   ; its previous screen is still to draw
+    ldh [hPrevReady], a
 .drawn:
     call MaybeSave
     call Prepare
@@ -403,7 +417,7 @@ MainLoop:
     xor a
     ld [wDirty], a
     call MoveHighlight
-    call Present
+    call PresentList
     jr .drawn
 
 ; TakeKey: wTaken = the next presses from the queue, or 0 (and z).
@@ -441,8 +455,8 @@ TakeKey:
     ret
 
 ; Prepare: draw the screen Down would show (or the text's first, from the
-; cover) ahead, for ShowReady: on a Game Boy Color on the screen not shown,
-; on the original Game Boy in wReadyBuffer.
+; cover) ahead on the screen not shown, for ShowReady; then the one Up would
+; show, in wPrevBuffer, for ShowPrev.
 Prepare:
     ld a, [wScreen]         ; not for the lists
     cp SCREEN_MARKS
@@ -450,12 +464,12 @@ Prepare:
     ld a, [wCursor]         ; nor while choosing a link
     and a
     ret nz
-    ldh a, [hReady]
-    and a
-    ret nz
     ldh a, [hQueuedKeys]    ; keys first
     and a
     ret nz
+    ldh a, [hReady]
+    and a
+    jp nz, PreparePrev
     ld a, READY_TRIED
     ldh [hReady], a
     ld hl, wSavedTop
@@ -502,13 +516,18 @@ Prepare:
     ldh [hReady], a
     jr .restore
 .drawn:
-    ldh a, [hIsCGB]
-    and a
-    jr z, .keep
+    ld a, 1                 ; (the original Game Boy's copy stops for keys)
+    ldh [hPreparing], a
     call CopyToHidden
-    jr .ready
-.keep:
-    call KeepBuffer
+    xor a
+    ldh [hPreparing], a
+    ldh a, [hStopped]
+    and a
+    jr z, .ready
+    xor a
+    ldh [hStopped], a
+    ldh [hReady], a
+    jr .restore
 .ready:
     ld a, READY
     ldh [hReady], a
@@ -548,24 +567,103 @@ ShowReady:
     ld a, [wReadyBars]
     cp b
     jr nz, .no
-    ldh a, [hIsCGB]
-    and a
-    jr z, .dmg
     call Flip
-    scf
-    ret
-.dmg:
-    ld hl, wReadyBuffer
-    call PresentDMG
     scf
     ret
 .no:
     and a
     ret
 
-; KeepBuffer: copy wBuffer to wReadyBuffer.
+; PreparePrev: draw the screen Up would show in wPrevBuffer, if it is not
+; there yet.
+PreparePrev:
+    ld a, [wScreen]
+    cp SCREEN_TEXT
+    ret nz
+    ldh a, [hPrevReady]
+    and a
+    ret nz
+    ld a, READY_TRIED
+    ldh [hPrevReady], a
+    ld hl, wSavedTop
+    ld de, wTop
+    call Copy4
+    ld a, ~(1 << KEY_UP)    ; stop for keys other than Up
+    ldh [hStopFor], a
+    xor a
+    ld [wDown], a
+    call Step
+    ld a, [wDirty]
+    and a
+    jr z, .restore          ; at the start: nothing before
+    xor a
+    ld [wDirty], a
+    ld hl, wPrevTop
+    ld de, wTop
+    call Copy4
+    ld a, [wMode]
+    ld [wPrevMode], a
+    ld a, [wBars]
+    ld [wPrevBars], a
+    ld a, 1
+    ldh [hPreparing], a
+    call Render
+    xor a
+    ldh [hPreparing], a
+    ldh a, [hStopped]
+    and a
+    jr z, .drawn
+    xor a                   ; stopped: try again later
+    ldh [hStopped], a
+    ldh [hPrevReady], a
+    jr .restore
+.drawn:
+    call KeepBuffer
+    ld a, READY
+    ldh [hPrevReady], a
+.restore:
+    ld hl, wTop
+    ld de, wSavedTop
+    jp Copy4
+
+; ShowPrev: carry if the screen to show is the one PreparePrev drew, now
+; shown.
+ShowPrev:
+    ldh a, [hPrevReady]
+    cp READY
+    jr nz, .no
+    ld a, [wScreen]
+    cp SCREEN_TEXT
+    jr nz, .no
+    ld a, [wCursor]
+    and a
+    jr nz, .no
+    ld hl, wTop
+    ld de, wPrevTop
+    call Cmp32
+    jr nz, .no
+    ld a, [wMode]
+    ld b, a
+    ld a, [wPrevMode]
+    cp b
+    jr nz, .no
+    ld a, [wBars]
+    ld b, a
+    ld a, [wPrevBars]
+    cp b
+    jr nz, .no
+    ld hl, wPrevBuffer
+    call CopyHidden
+    call Flip
+    scf
+    ret
+.no:
+    and a
+    ret
+
+; KeepBuffer: copy wBuffer to wPrevBuffer.
 KeepBuffer:
-    ld hl, wReadyBuffer
+    ld hl, wPrevBuffer
     ld de, wBuffer
     ld b, BUFFER_LEN / 16
 .loop:
@@ -1530,18 +1628,13 @@ ApplyScheme:
     ldh a, [rLCDC]
     bit 7, a
     call nz, WaitVBlank
-    ld a, [wScheme]
-    and 3
-    ld e, a
-    ld d, 0
-    ld hl, DmgSchemes
-    add hl, de
-    ld a, [hl]
+    call SetBgp
     ldh [rBGP], a
     ldh a, [hIsCGB]
     and a
     ret z
-    ld a, e
+    ld a, [wScheme]
+    and 3
     add a
     add a                   ; 4 bytes a scheme
     ld e, a
@@ -1574,12 +1667,34 @@ ApplyScheme:
 CgbOrder:
     db 0, 2, 0, 2, 0, 0, 2, 2
 
-; Shades of colours 0 (paper) and 1 (ink): BGP's bits 1-0 and 3-2.
+; SetBgp: a = hBGP = the original Game Boy's palette for scheme wScheme,
+; showing plane hFront.
+SetBgp:
+    ld a, [wScheme]
+    and 3
+    add a
+    ld e, a
+    ldh a, [hFront]
+    add e
+    ld e, a
+    ld d, 0
+    ld hl, DmgSchemes
+    add hl, de
+    ld a, [hl]
+    ldh [hBGP], a
+    ret
+
+; Each scheme's paper and ink as shades: BGP showing plane 0 (colours 0
+; and 2 paper, 1 and 3 ink), then plane 1 (0 and 1 paper, 2 and 3 ink).
+MACRO dmg_scheme
+    db \1 | (\2 << 2) | (\1 << 4) | (\2 << 6)
+    db \1 | (\1 << 2) | (\2 << 4) | (\2 << 6)
+ENDM
 DmgSchemes:
-    db (3 << 2) | 0         ; black on white
-    db (0 << 2) | 3         ; white on black
-    db (3 << 2) | 1         ; black on light grey
-    db (1 << 2) | 3         ; light grey on black
+    dmg_scheme 0, 3         ; black on white
+    dmg_scheme 3, 0         ; white on black
+    dmg_scheme 1, 3         ; black on light grey
+    dmg_scheme 3, 1         ; light grey on black
 
 ; Paper and ink as BGR555.
 MACRO rgb
@@ -3044,31 +3159,64 @@ Invert:
     ld [wInvCol], a
     jr .column
 
-; Present: show wBuffer.
+; Present: show wBuffer: draw it on the screen not shown, then show that.
 Present:
+    call CopyToHidden
+    jp Flip
+
+; PresentList: show a list (nothing is drawn ahead for them): on the
+; original Game Boy, straight onto the plane shown, as that is quicker.
+PresentList:
     ldh a, [hIsCGB]
     and a
-    jr nz, PresentCGB
+    jr nz, Present
     ld hl, wBuffer
-    ; fall through
+    ldh a, [hFront]
+    jp PresentPlane
 
-; PresentDMG: on the original Game Boy, copy the copy at hl to the tiles on
-; screen (to plane 0: the top half's bytes, then the bottom half's), a tile
-; (8 rows) at the start of each HBlank. From there to the next line's mode 3
-; is 71 M-cycles; the 8 rows take at most 63.
+
+; PresentDMG: on the original Game Boy, copy the copy at hl to the plane
+; of the tiles not shown (the top half's bytes, then the bottom half's), a
+; tile (8 rows) at the start of each HBlank. From there to the next line's
+; mode 3 is 71 M-cycles; the 8 rows take at most 63. Drawing ahead, it
+; stops (hStopped) for keys.
 PresentDMG:
+    ldh a, [hFront]
+    xor 1
+; PresentPlane: the same, to plane a.
+PresentPlane:
+    ld e, a
+    ld d, HIGH(VRAM_TOP)    ; (LOW(VRAM_TOP) is 0)
     push hl
-    ld de, VRAM_TOP
+    push af
     call .half
+    pop af
     pop hl
     inc hl
-    ld de, VRAM_LOW
+    or LOW(VRAM_LOW)
+    ld e, a
+    ld d, HIGH(VRAM_LOW)
 .half:
     ld b, SCREEN_TILES
     ldh a, [rLCDC]
     bit 7, a
     jr z, .off
 .tile:
+    ldh a, [hPreparing]
+    and a
+    jr z, .copy
+    ldh a, [hStopped]
+    and a
+    ret nz
+    ldh a, [hStopFor]
+    ld c, a
+    ldh a, [hQueuedKeys]
+    and c
+    jr z, .copy
+    ld a, 1
+    ldh [hStopped], a
+    ret
+.copy:
     ; Mode 3, interrupts allowed (the switch at line 71 waits for its
     ; HBlank), then the start of mode 0 with them held off.
 .mode3:
@@ -3111,20 +3259,21 @@ ENDR
     jr nz, .off
     ret
 
-; PresentCGB: copy wBuffer to the screen not shown, then show it.
-PresentCGB:
-    call CopyToHidden
-    jr Flip
-
-; CopyToHidden: copy wBuffer by DMA to the screen not shown.
+; CopyToHidden: copy wBuffer to the screen not shown.
 CopyToHidden:
+    ld hl, wBuffer
+; CopyHidden: copy the copy at hl to the screen not shown (on a Game Boy
+; Color by DMA).
+CopyHidden:
+    ldh a, [hIsCGB]
+    and a
+    jp z, PresentDMG
     ld de, VRAM_SECOND
     ldh a, [hFront]
     and a
     jr z, .second
     ld de, VRAM_TOP
 .second:
-    ld hl, wBuffer
     ld a, 128
     call Dma
     ld a, BUFFER_LEN / 16 - 128
@@ -3135,6 +3284,19 @@ Flip:
     ldh a, [hFront]
     xor 1
     ldh [hFront], a
+    ldh a, [hIsCGB]
+    and a
+    jr nz, .cgb
+    call SetBgp
+    ldh a, [rLCDC]
+    bit 7, a
+    jp nz, WaitVBlank
+    ldh a, [hBGP]           ; (the LCD is off)
+    ldh [rBGP], a
+    ret
+.cgb:
+    ldh a, [hFront]
+    and a
     ld a, LCDC_TOP
     jr z, .shown
     ld a, LCDC_SECOND
@@ -3575,6 +3737,7 @@ LoadSplash:
     call Copy
     ld a, %11100100         ; white, light, dark, black
     ldh [rBGP], a
+    ldh [hBGP], a
     jr .on
 .cgb:
     ld de, VRAM_TOP
@@ -4925,8 +5088,8 @@ wLine: ds 256
 wGlyphInfo: ds 4 * GLYPHS
 wGlyphAdvance: ds GLYPHS
 
-SECTION "ready buffer", WRAM0
-wReadyBuffer: ds BUFFER_LEN
+SECTION "previous buffer", WRAM0, ALIGN[4] ; (DMA)
+wPrevBuffer: ds BUFFER_LEN
 
 SECTION "variables", WRAM0
 wTextBank: ds 2
@@ -4993,6 +5156,9 @@ wSavedScreen: ds 1
 wReadyTop: ds 4
 wReadyMode: ds 1
 wReadyBars: ds 1
+wPrevTop: ds 4              ; what wPrevBuffer has (PreparePrev)
+wPrevMode: ds 1
+wPrevBars: ds 1
 wPct: ds 4
 wClip: ds 1                 ; DrawGlyph draws glyphs ending by this x
 wSkipCover: ds 1
@@ -5039,7 +5205,9 @@ SECTION "hram", HRAM
 hVBlank: ds 1
 hIsCGB: ds 1
 hLCDC: ds 1                 ; LCDC for each frame's start
-hFront: ds 1                ; GBC: the screen shown (0: the first)
+hFront: ds 1                ; the screen shown (0: the first; DMG: plane)
+hBGP: ds 1                  ; BGP for each frame's start
+hPrevReady: ds 1            ; what PreparePrev has drawn (READY...)
 hQueue: ds QUEUE_LEN        ; keys pressed, for the main loop
 hQueueIn: ds 1
 hQueueOut: ds 1
