@@ -117,7 +117,10 @@ fn stop_fades_out() {
 /// A book with two songs: the cover plays `a`, the text has links to `b`,
 /// background music `a` from line 100 and none from line 200.
 fn book() -> Vec<u8> {
-    let dir = std::env::temp_dir().join(format!("makebook-reader-music-{}", std::process::id()));
+    // A folder of its own for each call: tests run at the same time.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("makebook-reader-music-{}-{call}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("a.mid"), one_note()).unwrap();
     std::fs::write(dir.join("b.mid"), one_note()).unwrap();
