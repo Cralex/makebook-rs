@@ -93,6 +93,8 @@ DEF H_SPLASH_BANK EQU $0174   ; ours: the first splash screen's bank
 DEF H_SPLASH_COUNT EQU $0176  ; ... and how many
 DEF H_LINK_BANK EQU $0178     ; ours: the link table's first bank
 DEF H_LINK_COUNT EQU $017A    ; ... and how many links
+DEF H_PICTURE_BANK EQU $017C  ; ours: the pictures' directory bank
+DEF H_PICTURE_COUNT EQU $017E ; ... and how many pictures
 DEF H_LABELS EQU $0180        ; ours: the scroll bar's labels, or 0
 DEF SPLASH_LEN EQU 16 + 2 * SCREEN_TILES * 16 ; frames, then the tiles
 
@@ -155,7 +157,7 @@ SECTION "entry", ROM0[$0100]
     ds $0150 - @, 0         ; the cartridge header (rgbfix, the builder)
     ds 16, 0                ; the book's fields (the builder)
 Marker:                     ; at $0160: tells the builder this is ours
-    db "makebook-rs gb 2"
+    db "makebook-rs gb 3"
     ds 16, 0                ; fields of ours (the builder): H_INDEX
     ds $80, 0               ; H_LABELS: each a length and its bytes
 
@@ -2073,6 +2075,8 @@ DrawLine:
     dec b
     cp $01
     jr z, .pen
+    cp $03
+    jr z, .picture
     cp $04
     jr z, .link
     cp $80
@@ -2109,6 +2113,24 @@ DrawLine:
     adc 0
     ld d, a
     jr .draw
+.picture:                   ; `03 nnnn s`: line s of picture n
+    ld a, b
+    cp 3
+    ret c
+    ld a, [hl+]
+    ld e, a
+    ld a, [hl+]
+    ld d, a
+    ld a, [hl+]
+    dec b
+    dec b
+    dec b
+    push hl
+    push bc
+    call DrawStrip
+    pop bc
+    pop hl
+    jp .loop
 .link:                      ; `04 00` ends a link, `04 01 nnnn` starts one
     ld a, b
     and a
@@ -2145,6 +2167,170 @@ DrawLine:
     pop hl
     jr .loop
 
+; DrawStrip: line a of picture de (as many rows as a line has, or as are
+; left of it) at wPenY, ORed into wBuffer; then the glyph bank is selected
+; again. Pictures are kept by screen column, placed already (see "Pictures"
+; in docs/reader-gb.md).
+DrawStrip:
+    ldh [hStrip], a
+    ld a, [H_PICTURE_COUNT]
+    ld l, a
+    ld a, [H_PICTURE_COUNT + 1]
+    ld h, a
+    ld a, e
+    sub l
+    ld a, d
+    sbc h
+    ret nc                  ; no such picture
+    push de
+    ld a, [H_PICTURE_BANK]
+    ld e, a
+    ld a, [H_PICTURE_BANK + 1]
+    ld d, a
+    call SwitchBank
+    pop hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    ld de, $4000
+    add hl, de
+    ld a, [hl+]
+    ldh [hPicBank], a
+    ld a, [hl+]
+    ldh [hPicBank + 1], a
+    ld a, [hl+]
+    ldh [hPicSrc], a
+    ld a, [hl+]
+    ldh [hPicSrc + 1], a
+    ld a, [hl+]
+    ldh [hPicCol], a
+    ld a, [hl+]
+    ldh [hPicCols], a
+    ld a, [hl+]
+    ldh [hPicHeight], a
+    ld a, [hl]
+    ldh [hPicHeight + 1], a
+    ; Its first row here: the line × the line height.
+    ld hl, 0
+    ld a, [wLineHeight]
+    ld e, a
+    ld d, 0
+    ldh a, [hStrip]
+    and a
+    jr z, .first
+.times:
+    add hl, de
+    dec a
+    jr nz, .times
+.first:
+    ; Rows: a line's, or what is left of the picture, if fewer; and no
+    ; further than the screen's bottom.
+    ld a, [wLineHeight]
+    ld b, a
+    ldh a, [hPicHeight]
+    sub l
+    ld c, a
+    ldh a, [hPicHeight + 1]
+    sbc h
+    jp c, SelectGlyphs
+    jr nz, .rows            ; 256 or more left
+    ld a, c
+    and a
+    jp z, SelectGlyphs
+    cp b
+    jr nc, .rows
+    ld b, a
+.rows:
+    ld a, [wPenY]
+    cp SCREEN_H
+    jp nc, SelectGlyphs
+    ld c, a
+    ld a, SCREEN_H
+    sub c
+    cp b
+    jr nc, .fits
+    ld b, a
+.fits:
+    ld a, b
+    ldh [hPicRows], a
+    ldh a, [hPicSrc]        ; the first column's first row
+    add l
+    ldh [hPicSrc], a
+    ldh a, [hPicSrc + 1]
+    adc h
+    ldh [hPicSrc + 1], a
+    ldh a, [hPicBank]
+    ld e, a
+    ldh a, [hPicBank + 1]
+    ld d, a
+    call SwitchBank
+.column:
+    ldh a, [hPicCol]
+    ld b, a
+    ld a, [wPenY]
+    ld c, a
+    call BufferAddress
+    ldh a, [hPicSrc]
+    ld e, a
+    ldh a, [hPicSrc + 1]
+    ld d, a
+    ldh a, [hPicRows]
+    ld b, a
+    ld a, c
+    cp SPLIT_Y
+    jr nc, .last            ; all in the bottom half
+    ld a, SPLIT_Y
+    sub c                   ; rows left in the top half
+    cp b
+    jr nc, .last            ; all in the top half
+    ld c, a
+    ld a, b
+    sub c
+    ldh [hPicRest], a
+    ld b, c
+    call .run
+    push de
+    ldh a, [hPicCol]
+    ld b, a
+    ld a, SPLIT_Y
+    call BufferAddress
+    pop de
+    ldh a, [hPicRest]
+    ld b, a
+.last:
+    call .run
+    ldh a, [hPicHeight]     ; on to the next column
+    ld e, a
+    ldh a, [hPicHeight + 1]
+    ld d, a
+    ldh a, [hPicSrc]
+    ld l, a
+    ldh a, [hPicSrc + 1]
+    ld h, a
+    add hl, de
+    ld a, l
+    ldh [hPicSrc], a
+    ld a, h
+    ldh [hPicSrc + 1], a
+    ldh a, [hPicCol]
+    inc a
+    ldh [hPicCol], a
+    ldh a, [hPicCols]
+    dec a
+    ldh [hPicCols], a
+    jr nz, .column
+    jp SelectGlyphs
+; .run: b rows (1 or more) from de, ORed into the column at hl.
+.run:
+    ld a, [de]
+    inc de
+    or [hl]
+    ld [hl+], a
+    inc hl
+    dec b
+    jr nz, .run
+    ret
+
 ; MeasureLine: a = the width of the line in wLine (the pen at its end).
 MeasureLine:
     ld c, 0
@@ -2159,6 +2345,8 @@ MeasureLine:
     dec b
     cp $01
     jr z, .pen
+    cp $03
+    jr z, .picture
     cp $04
     jr z, .link
     cp $80
@@ -2200,6 +2388,16 @@ MeasureLine:
     adc 0
     ld d, a
     jr .add
+.picture:                   ; skip `03 nnnn s`
+    ld a, b
+    cp 3
+    jr c, .done
+    inc hl
+    inc hl
+    inc hl
+    sub 3
+    ld b, a
+    jr .loop
 .link:                      ; skip `04 00` and `04 01 nnnn`
     ld a, b
     and a
@@ -4414,6 +4612,8 @@ Snippet:
     ld a, [hl]
     cp $04
     jr z, .link
+    cp $03
+    jr z, .picture
     cp $01
     jr z, .two
     cp $80
@@ -4445,6 +4645,19 @@ Snippet:
     dec b
     dec b
     jr .loop
+.picture:                   ; `03 nnnn s`: "Picture", if nothing before
+    ld a, c
+    and a
+    jr nz, .done
+    ld hl, TextPicture
+.word:
+    ld a, [hl+]
+    and a
+    jr z, .done
+    ld [de], a
+    inc de
+    inc c
+    jr .word
 .link:                      ; left out: `04 00`, `04 01 nnnn`
     inc hl
     dec b
@@ -4846,6 +5059,7 @@ SettingValue:
     ret
 
 TextLinks: db "Links: A follow, B back", 0
+TextPicture: db "Picture", 0
 TextBookmarks: db "Bookmarks", 0
 TextOfMax: db " of 20", 0   ; MAX_MARKS (no slash: some fonts draw '/' as '\\')
 TextSettings: db "Settings", 0
@@ -5233,6 +5447,14 @@ hSpan: ds 1
 hFirst2: ds 1
 hLineY: ds 1                ; the line DrawGlyph last set up for
 hLineOff: ds 1
+hStrip: ds 1                ; DrawStrip's
+hPicBank: ds 2
+hPicSrc: ds 2
+hPicCol: ds 1
+hPicCols: ds 1
+hPicHeight: ds 2
+hPicRows: ds 1
+hPicRest: ds 1
 hDst: ds 2
 hTimer: ds 2                ; frames left of a splash screen (0: none)
 hTimeUp: ds 1

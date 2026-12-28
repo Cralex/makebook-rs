@@ -483,6 +483,86 @@ impl Glyphs {
 /// How a picture tile shows in [`Glyphs::extra`].
 pub(crate) const TILE: char = '\u{FFFC}';
 
+/// A picture for this project's GB reader, or a part of a tall one: the
+/// screen columns it covers, each `height` bytes (top row first, a 1 bit
+/// ink), the picture already placed in them.
+pub(crate) struct GbPicture {
+    pub first_column: u8,
+    pub columns: u8,
+    pub height: u16,
+    pub data: Vec<u8>,
+}
+
+/// Most GB pictures (and parts) a book takes: one bank of 8-byte entries.
+pub(crate) const GB_PICTURES_MAX: usize = 0x4000 / 8;
+
+/// A picture for the GB reader as ink (true) or paper, row by row, at most
+/// 160 pixels wide: a 1-bit BMP as Makebook takes it (a 1 bit is ink,
+/// whatever its palette); anything else lightened to greys, made 160 wide if
+/// wider, and dithered (Floyd–Steinberg). Also whether it was made smaller.
+fn gb_ink(d: &[u8]) -> Result<(usize, usize, Vec<bool>, bool), Error> {
+    let u32_at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if d.starts_with(b"BM") && d.get(28..30) == Some(&[1, 0]) && u32_at(30) == Some(0) {
+        let bad = || Error::Format("the BMP is cut short".into());
+        let data_at = u32_at(10).ok_or_else(bad)? as usize;
+        let width = u32_at(18).ok_or_else(bad)? as i32;
+        let height = u32_at(22).ok_or_else(bad)? as i32;
+        if (1..=160).contains(&width) && height != 0 {
+            let (w, h) = (width as usize, height.unsigned_abs() as usize);
+            let row_len = w.div_ceil(32) * 4;
+            let mut ink = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let src = if height > 0 { h - 1 - y } else { y };
+                let row = d.get(data_at + src * row_len..data_at + (src + 1) * row_len).ok_or_else(bad)?;
+                ink.extend((0..w).map(|x| row[x / 8] & (0x80 >> (x % 8)) != 0));
+            }
+            return Ok((w, h, ink, false));
+        }
+    }
+    let img = crate::image::Image::decode(d)?;
+    let (w, h) = (img.width as usize, img.height as usize);
+    if w == 0 || h == 0 {
+        return Err(Error::Format("the picture is empty".into()));
+    }
+    let light: Vec<f32> = img.rgb.iter().map(|&(r, g, b)| 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)).collect();
+    // Wider than the screen: averaged down to 160 wide.
+    let (nw, nh, mut light) = if w > 160 {
+        let nh = ((h * 160 + w / 2) / w).max(1);
+        let mut out = vec![0f32; 160 * nh];
+        for ty in 0..nh {
+            let (y0, y1) = (ty * h / nh, ((ty + 1) * h / nh).max(ty * h / nh + 1));
+            for tx in 0..160 {
+                let (x0, x1) = (tx * w / 160, ((tx + 1) * w / 160).max(tx * w / 160 + 1));
+                let sum: f32 = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))).map(|(y, x)| light[y * w + x]).sum();
+                out[ty * 160 + tx] = sum / ((y1 - y0) * (x1 - x0)) as f32;
+            }
+        }
+        (160, nh, out)
+    } else {
+        (w, h, light)
+    };
+    let mut ink = vec![false; nw * nh];
+    for y in 0..nh {
+        for x in 0..nw {
+            let v = light[y * nw + x].clamp(0.0, 255.0);
+            let dark = v < 128.0;
+            ink[y * nw + x] = dark;
+            let err = v - if dark { 0.0 } else { 255.0 };
+            let mut spread = |dx: isize, dy: usize, k: f32| {
+                let nx = x as isize + dx;
+                if (0..nw as isize).contains(&nx) && y + dy < nh {
+                    light[(y + dy) * nw + nx as usize] += err * k;
+                }
+            };
+            spread(1, 0, 7.0 / 16.0);
+            spread(-1, 1, 3.0 / 16.0);
+            spread(0, 1, 5.0 / 16.0);
+            spread(1, 1, 1.0 / 16.0);
+        }
+    }
+    Ok((nw, nh, ink, w > 160))
+}
+
 /// A marker that starts a GB sector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Marker {
@@ -495,8 +575,11 @@ pub(crate) struct Layout<'a> {
     screen: Screen,
     /// Right-to-left lines, Arabic letters joined, or CJK line breaking.
     writing: Writing,
-    /// Laying out for the GB reader (no links, pictures or songs).
+    /// Laying out for a GB reader (no songs).
     gb: bool,
+    /// This project's GB reader's version, or 0 for Makebook's: links from
+    /// 2, pictures of its own from 3.
+    gb_reader: u8,
     /// `~v` and `~c` in text order, with the line they apply to.
     pub markers: Vec<(u32, Marker)>,
     font: &'a Font,
@@ -515,6 +598,11 @@ pub(crate) struct Layout<'a> {
     volumes: Vec<u32>,
     pub(crate) index_line: Option<u32>,
     pictures: Vec<(String, Picture)>,
+    /// Pictures for this project's GB reader (parts of tall ones apart).
+    pub(crate) gb_pictures: Vec<GbPicture>,
+    /// The lines each GB picture was laid out as, by name as written, for
+    /// using it again.
+    gb_picture_lines: HashMap<String, Vec<Vec<u8>>>,
     /// Songs in order of first use, by name as written.
     songs: Vec<(String, Song)>,
     /// +0x90 records: splash and cover songs, then `(line, song or −1)`.
@@ -731,12 +819,76 @@ impl Layout<'_> {
         Ok(())
     }
 
-    /// Lay out a GB picture as glyphs: the 1-bit BMP is cut into tiles 16
-    /// pixels wide and a line high, each a glyph of its own, with the bits
-    /// copied as they are (palette ignored, so a 1 bit is drawn dark). One
-    /// line of tiles per text line, starting `01 x`. Returns why, if the
+    /// Lay out a GB picture: on this project's reader from version 3 as a
+    /// picture of its own, else as Makebook does. Returns why, if the
     /// picture can't be used.
     fn gb_picture(&mut self, path: &str) -> Result<Option<String>, Error> {
+        if self.gb_reader >= 3 { self.gb_picture_ours(path) } else { self.gb_picture_makebook(path) }
+    }
+
+    /// Lay out a picture for this project's GB reader: centred, in ink and
+    /// paper (see [`gb_ink`]), a line of the text for each line height of
+    /// it, `03` and its number (u16 LE) and which line of it. A picture
+    /// taller than a bank's worth is kept in parts, each numbered.
+    fn gb_picture_ours(&mut self, path: &str) -> Result<Option<String>, Error> {
+        if let Some(lines) = self.gb_picture_lines.get(path) {
+            self.lines.extend(lines.iter().cloned());
+            return Ok(None);
+        }
+        let full = self.base_dir.join(path);
+        let d = match std::fs::read(&full) {
+            Ok(d) => d,
+            Err(e) => return Ok(Some(format!("can't read picture {}: {e}", full.display()))),
+        };
+        let (w, h, ink, smaller) = match gb_ink(&d) {
+            Ok(v) => v,
+            Err(e) => return Ok(Some(format!("{}: {e}", full.display()))),
+        };
+        if smaller {
+            self.warnings.push(format!("{} is wider than the screen; made 160 pixels wide", full.display()));
+        }
+        let line_height = (usize::from(self.font.height) + usize::from(self.font.reserved[0])).max(1);
+        let x0 = (self.screen.width as usize - w) / 2;
+        let first = x0 / 8;
+        let columns = (x0 + w - 1) / 8 - first + 1;
+        let strips = h.div_ceil(line_height);
+        let per_part = (0x4000 / (columns * line_height)).clamp(1, 255);
+        let mut lines = Vec::new();
+        for start in (0..strips).step_by(per_part) {
+            let count = per_part.min(strips - start);
+            let (y0, y1) = (start * line_height, ((start + count) * line_height).min(h));
+            let mut data = Vec::with_capacity(columns * (y1 - y0));
+            for c in first..first + columns {
+                for y in y0..y1 {
+                    let mut b = 0u8;
+                    for bit in 0..8 {
+                        let x = c * 8 + bit;
+                        if (x0..x0 + w).contains(&x) && ink[y * w + x - x0] {
+                            b |= 0x80 >> bit;
+                        }
+                    }
+                    data.push(b);
+                }
+            }
+            let n = self.gb_pictures.len();
+            if n >= GB_PICTURES_MAX {
+                return Err(Error::Format(format!("more than {GB_PICTURES_MAX} pictures (counting each 16 KB of a tall one)")));
+            }
+            self.gb_pictures.push(GbPicture { first_column: first as u8, columns: columns as u8, height: (y1 - y0) as u16, data });
+            for s in 0..count {
+                lines.push(vec![0x03, n as u8, (n >> 8) as u8, s as u8]);
+            }
+        }
+        self.lines.extend(lines.iter().cloned());
+        self.gb_picture_lines.insert(path.to_owned(), lines);
+        Ok(None)
+    }
+
+    /// Lay out a GB picture as Makebook does, as glyphs: the 1-bit BMP is
+    /// cut into tiles 16 pixels wide and a line high, each a glyph of its
+    /// own, with the bits copied as they are (palette ignored, so a 1 bit is
+    /// drawn dark). One line of tiles per text line, starting `01 x`.
+    fn gb_picture_makebook(&mut self, path: &str) -> Result<Option<String>, Error> {
         let full = self.base_dir.join(path);
         let d = match std::fs::read(&full) {
             Ok(d) => d,
@@ -1160,8 +1312,8 @@ pub struct Built {
 }
 
 /// Lay source text out into engine lines. `gb`: for a GB reader, which has
-/// no songs, nor links unless `gb_links` (this project's reader); their
-/// markup is dropped.
+/// no songs, nor links unless `gb_reader` (this project's reader's version,
+/// or 0) is 2 or more; their markup is dropped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out<'a>(
     font: &'a Font,
@@ -1171,7 +1323,7 @@ pub(crate) fn lay_out<'a>(
     base_dir: &std::path::Path,
     screen: Screen,
     gb: bool,
-    gb_links: bool,
+    gb_reader: u8,
     writing: Writing,
     typesetting: &'a Typesetting,
     midi: midi::Conversion,
@@ -1180,6 +1332,7 @@ pub(crate) fn lay_out<'a>(
         screen,
         writing,
         gb,
+        gb_reader,
         markers: Vec::new(),
         font,
         typesetting,
@@ -1194,6 +1347,8 @@ pub(crate) fn lay_out<'a>(
         volumes: Vec::new(),
         index_line: None,
         pictures: Vec::new(),
+        gb_pictures: Vec::new(),
+        gb_picture_lines: HashMap::new(),
         songs: Vec::new(),
         splash_song: None,
         cover_song: None,
@@ -1228,7 +1383,7 @@ pub(crate) fn lay_out<'a>(
                 let before = p.items.len();
                 p.items.retain(|i| match i {
                     Item::PlayStart(_) | Item::Music(..) => false,
-                    Item::LinkStart(_) | Item::LinkEnd | Item::Target(_) => gb_links,
+                    Item::LinkStart(_) | Item::LinkEnd | Item::Target(_) => gb_reader >= 2,
                     _ => true,
                 });
                 dropped |= p.items.len() != before;
@@ -1236,7 +1391,7 @@ pub(crate) fn lay_out<'a>(
             layout.paragraph(&p)?;
         }
     }
-    let w = if gb_links { "songs are left out: the GB reader has no music" } else { "links and songs are left out: the GB reader has none" }.to_owned();
+    let w = if gb_reader >= 2 { "songs are left out: the GB reader has no music" } else { "links and songs are left out: the GB reader has none" }.to_owned();
     if dropped && !layout.warnings.contains(&w) {
         layout.warnings.push(w);
     }
@@ -1264,7 +1419,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             )));
         }
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, false, opts.writing, &opts.typesetting, opts.midi)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, 0, opts.writing, &opts.typesetting, opts.midi)?;
     if ours {
         // This project's reader doesn't decode JPEG: store the pixels.
         for (_, p) in &mut layout.pictures {

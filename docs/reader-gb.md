@@ -70,11 +70,13 @@ without bookmarks) still load.
 changing the reader needs RGBDS.
 
 The ROM is 32 KB (two banks), so a book's text starts at bank 2; it is
-marked by `makebook-rs gb 2` at 0x160. The builder writes fields of ours
-after it: the index line (`~i`) + 1, or 0, at 0x170 (u32 LE); the first
+marked by `makebook-rs gb 3` at 0x160 (the digit is the reader's version:
+links came with 2, pictures of its own with 3). The builder writes fields
+of ours after it: the index line (`~i`) + 1, or 0, at 0x170 (u32 LE); the first
 splash screen's bank (u16 LE) at 0x174 and how many there are at 0x176;
 the link table's first bank and the number of links (u16 LE each) at
-0x178; and from 0x180 the scroll bar's four labels, each a length and its bytes as in a
+0x178; the pictures' directory bank and how many pictures (u16 LE each)
+at 0x17C; and from 0x180 the scroll bar's four labels, each a length and its bytes as in a
 line, or a 0 for the reader's English. The labels' characters are glyphs
 of the book like any other, taken from the fallback fonts (Unifont) when
 the book's font lacks them; a fallback glyph that would lose rows on the
@@ -152,6 +154,26 @@ top half's tiles to VRAM bank 0 and the bottom half's to bank 1, with a
 palette of greys. Afterwards it sets VRAM up for the text again. While the
 LCD is off there are no vertical blanks, so a timer interrupt (about 64
 times a second) reads the keys then.
+
+Pictures (`~b{file}`) can be PNG, JPEG or BMP files of any size; a
+picture wider than the screen is made 160 pixels wide. Each is turned into
+ink and paper: a 1-bit BMP as Makebook takes it (a 1 bit is ink, whatever
+its palette), anything else made grey and dithered (Floyd–Steinberg), so
+greys come out as patterns of dots. Ink takes the colour scheme's ink, as
+text does. A picture is centred and takes a line of the text for each
+line height of it, `03`, its number (u16 LE) and which line of it; so it
+scrolls with the text, is drawn ahead with it, and isn't limited by the
+256 glyphs. A bookmark on one shows "Picture".
+
+The builder keeps a picture by screen column, already placed: for each
+column it covers, its bytes from the top. The reader ORs a line's rows of
+each column straight into the page's copy, with no shifting. After the
+link table comes a directory bank, 8 bytes a picture (its bank and address
+there, u16 LE each; its first column; how many columns; its height, u16
+LE), then the pictures packed into banks. A picture taller than a bank's
+worth is kept in parts, each numbered as a picture. (On Makebook's reader,
+and on this one before version 3, a GB picture must be a 1-bit BMP 160
+wide, cut into glyphs as Makebook does: see formats.md.)
 
 Links are marked in the lines as on the GBA (`04 01` and the link's
 number, big-endian, then `04 00` at its end; a link that runs on to the

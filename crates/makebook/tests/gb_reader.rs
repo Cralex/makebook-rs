@@ -124,3 +124,59 @@ fn links_are_kept_for_the_reader() {
     // The first line starts the link: `04 01` and its number.
     assert!(lines[2].1.windows(6).any(|w| w == [4, 1, 0, 0, 0, 0]), "{:?}", lines[2].1);
 }
+
+/// A 24-bit BMP, `w` × `h`, with the pixels `ink` says black and the rest
+/// white.
+fn bmp(w: usize, h: usize, ink: impl Fn(usize, usize) -> bool) -> Vec<u8> {
+    let row = (w * 3).div_ceil(4) * 4;
+    let mut d = Vec::new();
+    d.extend(b"BM");
+    d.extend(((54 + row * h) as u32).to_le_bytes());
+    d.extend([0; 4]);
+    d.extend(54u32.to_le_bytes());
+    d.extend(40u32.to_le_bytes());
+    d.extend((w as i32).to_le_bytes());
+    d.extend((h as i32).to_le_bytes());
+    d.extend(1u16.to_le_bytes());
+    d.extend(24u16.to_le_bytes());
+    d.extend([0; 24]);
+    for y in (0..h).rev() {
+        for x in 0..w {
+            d.extend(if ink(x, y) { [0; 3] } else { [255; 3] });
+        }
+        d.resize(d.len() + row - w * 3, 0);
+    }
+    d
+}
+
+#[test]
+fn pictures_are_kept_by_column_for_the_reader() {
+    let dir = std::env::temp_dir().join(format!("makebook-gb-pictures-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 20 × 30: the left half black. Centred, it starts at x 70.
+    std::fs::write(dir.join("half.bmp"), bmp(20, 30, |x, _| x < 10)).unwrap();
+    // Wider than the screen: made 160 wide (and 2 high).
+    std::fs::write(dir.join("wide.bmp"), bmp(320, 4, |_, _| true)).unwrap();
+    let source = "Before.\n\n~b{half.bmp}\n\nBetween.\n\n~b{wide.bmp}\n\n~b{half.bmp}\n\nAfter.\n";
+    let opts = Options { title1: "Title".into(), title2: "Author".into(), base_dir: dir.clone(), ..Options::default() };
+    let built = gb::build(READER, &font(), source, &opts).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let rom = &built.rom;
+    assert_eq!(u16::from_le_bytes([rom[0x17E], rom[0x17F]]), 2, "one picture used twice is kept once");
+    let dir_bank = usize::from(u16::from_le_bytes([rom[0x17C], rom[0x17D]]));
+    let entry = |n: usize| &rom[dir_bank * BANK + 8 * n..dir_bank * BANK + 8 * n + 8];
+    let e = entry(0);
+    let (bank, at) = (usize::from(u16::from_le_bytes([e[0], e[1]])), usize::from(u16::from_le_bytes([e[2], e[3]])));
+    assert_eq!((e[4], e[5], u16::from_le_bytes([e[6], e[7]])), (8, 4, 30), "columns 8-11 (x 70-89), 30 rows");
+    let data = &rom[bank * BANK + at - 0x4000..][..4 * 30];
+    assert!(data[..30].iter().all(|&b| b == 0x03), "x 70-71 black");
+    assert!(data[30..60].iter().all(|&b| b == 0xFF), "x 72-79 black");
+    assert!(data[60..].iter().all(|&b| b == 0x00), "x 80-89 white");
+    let e = entry(1);
+    assert_eq!((e[4], e[5], u16::from_le_bytes([e[6], e[7]])), (0, 20, 2), "the wide one");
+    assert!(built.warnings.iter().any(|w| w.contains("made 160 pixels wide")), "{:?}", built.warnings);
+    // A line of the text for each line height (12) of a picture.
+    let lines: Vec<&Vec<u8>> = built.lines.iter().filter(|l| l.first() == Some(&3)).collect();
+    let expect: Vec<Vec<u8>> = [(0, 0), (0, 1), (0, 2), (1, 0), (0, 0), (0, 1), (0, 2)].iter().map(|&(n, s)| vec![3, n, 0, s]).collect();
+    assert_eq!(lines, expect.iter().collect::<Vec<_>>());
+}

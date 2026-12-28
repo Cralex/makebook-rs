@@ -33,6 +33,12 @@ const LINKS_PER_BANK: usize = BANK / 4;
 /// ... and the scroll bar's labels here, each a length and its bytes as in
 /// a line (none: a 0, for the reader's English).
 const LABELS_AT: usize = 0x180;
+/// From version 3: the pictures' directory bank and how many entries it has
+/// (u16 LE each). An entry is 8 bytes: the picture's bank (u16 LE), its
+/// address there (u16 LE), its first screen column, how many columns, and its
+/// height (u16 LE). A picture is its columns' bytes, each column `height`
+/// bytes from the top; a picture never crosses a bank.
+const PICTURES_AT: usize = 0x17C;
 const LABELS_LEN: usize = 0x80;
 /// A splash screen in its bank: frames to show it (u16 LE, 0: until a
 /// button), 14 zeros, then the screen's 360 tiles (2 bits a pixel) in the
@@ -582,7 +588,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             return Err(Error::Format(format!("a splash screen is {}×{}; the GB screen is 160×144", s.image.width, s.image.height)));
         }
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true, our_version(template) >= 2, opts.writing, &opts.typesetting, Default::default())?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GB_SCREEN, true, our_version(template), opts.writing, &opts.typesetting, Default::default())?;
     if layout.link_names.len() > usize::from(u16::MAX) {
         return Err(Error::Format("more than 65535 links".into()));
     }
@@ -697,6 +703,41 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             layout.warnings.push(format!("link to missing target {name:?}"));
         }
     }
+    // Pictures: the directory, then the pictures packed into banks.
+    let mut picture_bank = 0;
+    if !layout.gb_pictures.is_empty() {
+        let skip = |rom: &mut Vec<u8>| {
+            if (rom.len() / BANK) % 0x20 == 0 {
+                rom.extend(vec![0u8; BANK]);
+            }
+        };
+        skip(&mut rom);
+        picture_bank = rom.len() / BANK;
+        rom.extend(vec![0u8; BANK]);
+        let mut dir = vec![0u8; BANK];
+        let mut buf: Vec<u8> = Vec::new();
+        let mut bank = 0;
+        for (n, p) in layout.gb_pictures.iter().enumerate() {
+            if bank == 0 || buf.len() + p.data.len() > BANK {
+                if bank != 0 {
+                    buf.resize(BANK, 0);
+                    rom.extend(std::mem::take(&mut buf));
+                }
+                skip(&mut rom);
+                bank = rom.len() / BANK;
+            }
+            let e = &mut dir[n * 8..n * 8 + 8];
+            e[..2].copy_from_slice(&(bank as u16).to_le_bytes());
+            e[2..4].copy_from_slice(&(0x4000 + buf.len() as u16).to_le_bytes());
+            e[4] = p.first_column;
+            e[5] = p.columns;
+            e[6..].copy_from_slice(&p.height.to_le_bytes());
+            buf.extend(&p.data);
+        }
+        buf.resize(BANK, 0);
+        rom.extend(buf);
+        rom[picture_bank * BANK..(picture_bank + 1) * BANK].copy_from_slice(&dir);
+    }
     rom.resize((rom.len() / BANK).next_power_of_two() * BANK, 0);
     if rom.len() > MAX_BANKS * BANK {
         return Err(Error::Format("the book doesn't fit in 8 MB".into()));
@@ -732,6 +773,10 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
         rom[LINKS_AT + 2..LINKS_AT + 4].copy_from_slice(&(layout.link_names.len() as u16).to_le_bytes());
         rom[LABELS_AT..LABELS_AT + LABELS_LEN].fill(0);
         rom[LABELS_AT..LABELS_AT + labels.len()].copy_from_slice(&labels);
+    }
+    if our_version(&rom) >= 3 {
+        rom[PICTURES_AT..PICTURES_AT + 2].copy_from_slice(&(picture_bank as u16).to_le_bytes());
+        rom[PICTURES_AT + 2..PICTURES_AT + 4].copy_from_slice(&(layout.gb_pictures.len() as u16).to_le_bytes());
     }
     let sum = rom[0x134..0x14D].iter().fold(0x19u8, |a, &b| a.wrapping_add(b));
     rom[0x14D] = sum.wrapping_neg();
