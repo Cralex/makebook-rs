@@ -849,9 +849,103 @@ Titles:
     ld a, 2
     ret
 
+; FindBank: wRecBank = the last text bank whose first line is at most
+; wTarget, found by halving (the text banks run from wTextBank to the glyph
+; bank; an empty one, at a multiple of $20, stands for the bank after it).
+FindBank:
+    ld a, [wTextBank]
+    ld [wLoBank], a
+    ld a, [wTextBank + 1]
+    ld [wLoBank + 1], a
+    ld a, [wGlyphBank]
+    sub 1
+    ld [wHiBank], a
+    ld a, [wGlyphBank + 1]
+    sbc 0
+    ld [wHiBank + 1], a
+.loop:
+    ld a, [wLoBank]
+    ld c, a
+    ld a, [wLoBank + 1]
+    ld b, a
+    ld a, [wHiBank]
+    sub c
+    ld l, a
+    ld a, [wHiBank + 1]
+    sbc b
+    ld h, a
+    jr c, .done
+    or l
+    jr z, .done
+    inc hl                  ; mid = lo + (hi - lo + 1) / 2
+    srl h
+    rr l
+    add hl, bc
+    push hl
+    ld d, h
+    ld e, l
+    call .probe
+    pop hl
+    jr c, .lower
+    ld a, e                 ; lo = the bank probed
+    ld [wLoBank], a
+    ld a, d
+    ld [wLoBank + 1], a
+    jr .loop
+.lower:
+    dec hl                  ; hi = mid - 1
+    ld a, l
+    ld [wHiBank], a
+    ld a, h
+    ld [wHiBank + 1], a
+    jr .loop
+.done:
+    ld a, [wLoBank]
+    ld [wRecBank], a
+    ld a, [wLoBank + 1]
+    ld [wRecBank + 1], a
+    ret
+; .probe: carry unless bank de (or the one after, if de is empty) starts
+; with a record whose first line is at most wTarget.
+.probe:
+    call SwitchBank
+    ld hl, $4000
+    ld a, [hl+]
+    ld b, a
+    ld c, [hl]
+    or c
+    jr nz, .record
+    inc de
+    ld a, [wHiBank]
+    sub e
+    ld a, [wHiBank + 1]
+    sbc d
+    ret c                   ; past hi
+    call SwitchBank
+    ld a, [hl-]
+    ld c, a
+    ld b, [hl]
+    or b
+    scf
+    ret z
+.record:
+    ld a, b
+    and c
+    inc a
+    scf
+    ret z                   ; FF FF: no records
+    push de
+    ld hl, wTarget
+    ld de, $4000 + REC_FIRST
+    call Cmp32
+    pop de
+    ret
+
 ; SeekLine: set the line reader to line wTarget.
 SeekLine:
-    call RecFirst
+    call FindBank
+    ld hl, $4000
+    call RecCheck
 .loop:
     ret c
     call Titles
@@ -1721,35 +1815,86 @@ PercentLine:
     call Cmp32
     ld a, 100
     ret nc
-    ; wAcc = lines × 100, then subtract the total while it fits.
-    ld hl, wAcc
-    call Zero4
-    ld c, 100
-.mul:
-    push bc
+    ; wAcc = lines × 100 (× 4, + × 32, + × 64), wDiv = the count × 64.
     ld hl, wAcc
     ld de, wPct
-    call Add32
+    call Copy4
+    ld hl, wAcc
+    call Shl32
+    ld hl, wAcc
+    call Shl32
+    ld hl, wDiv
+    ld de, wAcc
+    call Copy4
+    ld c, 3
+.x32:
+    push bc
+    ld hl, wDiv
+    call Shl32
     pop bc
     dec c
-    jr nz, .mul
-    ld c, 0
-.div:
-    push bc
+    jr nz, .x32
     ld hl, wAcc
+    ld de, wDiv
+    call Add32
+    ld hl, wDiv
+    call Shl32
+    ld hl, wAcc
+    ld de, wDiv
+    call Add32
+    ld hl, wDiv
     ld de, wTotal
-    call Cmp32
+    call Copy4
+    ld c, 6
+.x64:
+    push bc
+    ld hl, wDiv
+    call Shl32
     pop bc
-    jr c, .done
+    dec c
+    jr nz, .x64
+    ; Long division: seven bits of quotient (it is below 100).
+    ld bc, $0700            ; b: bits left, c: the quotient
+.div:
+    sla c
     push bc
     ld hl, wAcc
-    ld de, wTotal
+    ld de, wDiv
+    call Cmp32
+    jr c, .less
     call Sub32
     pop bc
     inc c
-    jr .div
-.done:
+    push bc
+.less:
+    ld hl, wDiv + 3
+    call Shr32
+    pop bc
+    dec b
+    jr nz, .div
     ld a, c
+    ret
+
+; Shl32: [hl] <<= 1.
+Shl32:
+    sla [hl]
+    inc hl
+    rl [hl]
+    inc hl
+    rl [hl]
+    inc hl
+    rl [hl]
+    ret
+
+; Shr32: [hl - 3] >>= 1, hl at its top byte.
+Shr32:
+    srl [hl]
+    dec hl
+    rr [hl]
+    dec hl
+    rr [hl]
+    dec hl
+    rr [hl]
     ret
 
 ; WriteNumber: a (0-255) at hl as decimal and '%', ended by 0.
@@ -2150,6 +2295,9 @@ ScanGlyphs:
     ld a, e
     cp LOW(GLYPHS)
     jp nz, .glyph
+    ld a, $FF               ; DrawGlyph's line: none yet
+    ldh [hLineY], a
+    ldh [hLineOff], a
     ret
 
 ; BufferAddress: hl = the byte of column b at line a. Keeps bc, de.
@@ -2187,6 +2335,50 @@ FOR COL, COLUMNS
     dw COL * COL_BYTES
 ENDR
 
+; DrawGlyph's parts in one half. PART spill, hOrN, byte: if byte (0 left,
+; 1 right) of the glyph's rows has pixels in this column (spill 0: shifted
+; right into it; 1: the bits shifted out of the column before), OR them in.
+MACRO PART
+    ldh a, [hPage]
+IF \1
+    inc a
+ENDC
+    ld h, a
+    ldh a, [\2]
+    ld l, a
+    ld a, [hl]
+    and a
+    jr z, .skip\@
+    ld a, h
+    ldh [hTable], a
+    ldh a, [hSrc]
+    ld c, a
+    ldh a, [hSrc + 1]
+    ld b, a
+IF \3
+    inc bc
+ENDC
+    call RunPart
+.skip\@:
+ENDM
+
+; NEXT_COLUMN: on to the next column, or done if it is off the screen.
+MACRO NEXT_COLUMN
+    ldh a, [hCol]
+    inc a
+    cp COLUMNS
+    jp nc, .done
+    ldh [hCol], a
+    ldh a, [hDst]
+    add COL_BYTES
+    ldh [hDst], a
+    jr nc, .same\@
+    ldh a, [hDst + 1]
+    inc a
+    ldh [hDst + 1], a
+.same\@:
+ENDM
+
 ; DrawGlyph: glyph de at (wPenX + wPenOffset, wPenY), the glyph bank
 ; selected; wPenX moves on by its width.
 ;
@@ -2215,6 +2407,164 @@ DrawGlyph:
     ld a, [wClip]
     cp c
     jp c, .done
+    ld a, b
+    cp SCREEN_W - 16
+    jp nc, .general         ; near the right edge
+    ldh a, [hLineY]
+    ld c, a
+    ld a, [wPenY]
+    cp c
+    call nz, LineSetup
+    ldh a, [hLineOff]
+    cp $FF
+    jp z, .general          ; the line is not all in one half
+
+    ; Nearly always: the line in one half, the glyph's pixels in its left
+    ; byte, and its rows and the column bytes they go to not crossing a
+    ; page. Then it is drawn into its column and the next by OrRowsFast.
+    ld c, a                 ; c: the line's place in a column
+    ld h, d
+    ld l, e
+    add hl, hl
+    add hl, hl
+    ld a, l
+    add LOW(wGlyphInfo)
+    ld l, a
+    ld a, h
+    adc HIGH(wGlyphInfo)
+    ld h, a
+    ld a, [hl+]
+    and a
+    jp z, .done             ; no pixels
+    ldh [hRows], a
+    ld a, [hl+]
+    add a
+    ldh [hFirst2], a        ; 2 × the first row
+    add c
+    ld c, a                 ; the first row's place in a column
+    ld a, [hl+]
+    ldh [hOr0], a
+    ld a, [hl]
+    and a
+    jp nz, .general         ; pixels in the right byte
+    ; The first row's byte in its column.
+    ld a, b
+    and $F8
+    rrca
+    rrca
+    add LOW(ColumnBase)
+    ld l, a
+    ld h, HIGH(ColumnBase)
+    ld a, [hl+]
+    ld h, [hl]
+    add c
+    ld l, a
+    jr nc, .dst
+    inc h
+.dst:
+    ldh a, [hRows]
+    add a
+    dec a
+    ld c, a                 ; c: the bytes a run spans, less 1
+    add l
+    jp c, .general
+    ld a, l
+    add COL_BYTES
+    add c
+    jp c, .general          ; (in the next column)
+    ld a, l
+    ldh [hDst], a
+    ld a, h
+    ldh [hDst + 1], a
+    ; The first row's bytes: the record ($4000 + 33 × glyph) + 1 + 2 × row.
+    ld h, d
+    ld l, e
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, hl
+    add hl, de
+    ldh a, [hFirst2]
+    inc a
+    add l
+    ld l, a
+    ld a, h
+    adc $40
+    ld h, a
+    ld a, l
+    add c
+    jp c, .general
+    ; The run's entry into OrRowsFast, 8 bytes a row.
+    ldh a, [hRows]
+    ld c, a
+    ld a, 16
+    sub c
+    add a
+    add a
+    add a
+    add LOW(OrRowsFast)
+    ld e, a
+    ld a, 0
+    adc HIGH(OrRowsFast)
+    ld d, a
+    ; Which columns have pixels: c its own, b the next.
+    ld a, b
+    and 7
+    add a
+    add HIGH(ShiftTables)
+    ldh [hPage], a
+    push hl
+    ld h, a
+    ldh a, [hOr0]
+    ld l, a
+    ld c, [hl]
+    inc h
+    ld b, [hl]
+    pop hl
+    ld a, c
+    and a
+    jr z, .next
+    push hl                 ; the rows
+    push de                 ; the entry
+    push bc
+    ld bc, .ran
+    push bc                 ; where the run returns to
+    push de                 ; ... from the entry
+    ld b, h
+    ld c, l
+    ldh a, [hPage]
+    ld d, a
+    ldh a, [hDst]
+    ld l, a
+    ldh a, [hDst + 1]
+    ld h, a
+    ret
+.ran:
+    pop bc
+    pop de
+    pop hl
+.next:
+    ld a, b
+    and a
+    jp z, .done
+    ld bc, .done
+    push bc
+    push de
+    ld b, h
+    ld c, l
+    ldh a, [hPage]
+    inc a
+    ld d, a
+    ldh a, [hDst]
+    add COL_BYTES
+    ld l, a
+    ldh a, [hDst + 1]
+    adc 0
+    ld h, a
+    ret
+
+.general:
     ld a, b
     and 7
     add a
@@ -2323,6 +2673,58 @@ DrawGlyph:
 
     ; The left byte into its column and the next, the right byte into the
     ; next and the one after.
+    ldh a, [hRows2]
+    and a
+    jp nz, .split
+    ; In one half (nearly always): each part is one run, from the same
+    ; entry into OrRows, to the same place in each column.
+    ldh a, [hRows]
+    ld b, a
+    ld a, 16
+    sub b
+    ld b, a
+    add a
+    add a
+    add a
+    add b                   ; 9 bytes a row
+    add LOW(OrRows)
+    ldh [hEntry], a
+    ld a, 0
+    adc HIGH(OrRows)
+    ldh [hEntry + 1], a
+    ldh a, [hRows]          ; ... and into OrRowsFast, 8 bytes a row
+    ld b, a
+    add a
+    dec a
+    ldh [hSpan], a          ; the bytes a run spans, less 1
+    ld a, 16
+    sub b
+    add a
+    add a
+    add a
+    add LOW(OrRowsFast)
+    ldh [hEntryFast], a
+    ld a, 0
+    adc HIGH(OrRowsFast)
+    ldh [hEntryFast + 1], a
+    ldh a, [hBase]
+    ld l, a
+    ldh a, [hBase + 1]
+    ld h, a
+    ldh a, [hRowOff]
+    add l
+    ldh [hDst], a
+    ld a, 0
+    adc h
+    ldh [hDst + 1], a
+    PART 0, hOr0, 0
+    NEXT_COLUMN
+    PART 1, hOr0, 0
+    PART 0, hOr1, 1
+    NEXT_COLUMN
+    PART 1, hOr1, 1
+    jp .done
+.split:
     ldh a, [hOr0]
     ld l, a
     ldh a, [hPage]
@@ -2370,6 +2772,40 @@ DrawGlyph:
     ld a, $FF
 .moved:
     ld [wPenX], a
+    ret
+
+; LineSetup: for DrawGlyph, hLineY = wPenY (in a), and hLineOff = the
+; line's place in a column if all its rows (wGlyphRows) are in one half of
+; the screen, or $FF. Keeps de.
+LineSetup:
+    ldh [hLineY], a
+    ld c, a
+    ld a, [wGlyphRows]
+    add c
+    jr c, .no
+    ld l, a                 ; the line's end
+    ld a, c
+    cp SPLIT_Y
+    jr nc, .low
+    ld a, SPLIT_Y
+    cp l
+    jr c, .no
+    ld a, c
+    add a
+    jr .set
+.low:
+    ld a, SCREEN_H
+    cp l
+    jr c, .no
+    ld a, c
+    sub SPLIT_Y
+    add a
+    inc a
+    jr .set
+.no:
+    ld a, $FF
+.set:
+    ldh [hLineOff], a
     ret
 
 ; NextColumn: on to the next column; carry if it is off the screen.
@@ -2423,6 +2859,59 @@ Pass:
     ld b, a
     ldh a, [hRows2]
     jp OrRun
+
+; RunPart: OR a run of rows from bc through table hTable into hDst: by
+; OrRowsFast if neither the rows nor the column's bytes cross a 256-byte
+; page, else by OrRows.
+RunPart:
+    ldh a, [hSpan]
+    ld e, a
+    add c
+    jr c, .slow
+    ldh a, [hDst]
+    ld l, a
+    add e
+    jr c, .slow
+    ldh a, [hEntryFast]
+    ld e, a
+    ldh a, [hEntryFast + 1]
+    ld d, a
+    push de
+    ldh a, [hDst + 1]
+    ld h, a
+    ldh a, [hTable]
+    ld d, a
+    ret
+.slow:
+    ld d, b
+    ld e, c
+    ldh a, [hDst]
+    ld c, a
+    ldh a, [hDst + 1]
+    ld b, a
+    ldh a, [hEntry]
+    ld l, a
+    ldh a, [hEntry + 1]
+    ld h, a
+    push hl
+    ldh a, [hTable]
+    ld h, a
+    ret
+
+; OrRowsFast: rows from bc (every second byte) through the table at page d,
+; ORed into hl (every second byte), none crossing a page.
+OrRowsFast:
+REPT 16
+    ld a, [bc]
+    inc c
+    inc c
+    ld e, a
+    ld a, [de]
+    or [hl]
+    ld [hl+], a
+    inc l
+ENDR
+    ret
 
 ; OrRun: a rows (1-16), from de (every second byte) through the table at
 ; page hTable, ORed into bc (every second byte). de and bc move on.
@@ -4450,6 +4939,7 @@ wFirst: ds 4
 wEnd: ds 4
 wTmp32: ds 4
 wAcc: ds 4
+wDiv: ds 4
 wTmp: ds 2
 wFontHeight: ds 1
 wGlyphRows: ds 1
@@ -4542,6 +5032,8 @@ wMenuBar: ds 1
 wNote: ds 2                 ; a message for the bottom bar, or 0
 wSplash: ds 1
 wSplashMode: ds 1           ; VRAM holds a splash screen
+wLoBank: ds 2               ; FindBank's
+wHiBank: ds 2
 
 SECTION "hram", HRAM
 hVBlank: ds 1
@@ -4567,5 +5059,12 @@ hOr1: ds 1
 hSrc: ds 2
 hBase: ds 2
 hRowOff: ds 1
+hEntry: ds 2
+hEntryFast: ds 2
+hSpan: ds 1
+hFirst2: ds 1
+hLineY: ds 1                ; the line DrawGlyph last set up for
+hLineOff: ds 1
+hDst: ds 2
 hTimer: ds 2                ; frames left of a splash screen (0: none)
 hTimeUp: ds 1
