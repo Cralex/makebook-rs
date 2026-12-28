@@ -5,6 +5,7 @@
 //! in `docs/formats.md`.
 
 pub mod arabic;
+pub mod art;
 pub mod bdf;
 pub mod builtin;
 pub mod codepage;

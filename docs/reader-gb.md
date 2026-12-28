@@ -2,7 +2,8 @@
 
 This project's own reader for Game Boy and Game Boy Color books, freely
 licensed like the rest of it. `book build --gb` builds a GB book on it, in
-the built-in fonts unless `--font` says otherwise; `--template book.gb`
+the built-in fonts unless `--font` says otherwise (Pocket 8, 16 lines a
+screen, when it has every letter of the text); `--template book.gb`
 builds on Makebook's reader instead. It is early work: see "Not yet"
 below.
 

@@ -102,9 +102,11 @@ struct BuildArgs {
     #[arg(long, default_value_t = 0.0)]
     splash_seconds: f32,
     /// Font: a .gbf file, or a built-in font: ark-pixel-10, ark-pixel-12
-    /// (larger) or unifont [default: ark-pixel-10, or unifont for text
-    /// mostly in Chinese, Japanese or Korean; either way with unifont for
-    /// characters it lacks. GB books need an 8-pixel font of yours]
+    /// (larger), pocket-8 (8-pixel lines, Western European) or unifont
+    /// [default: pocket-8 for GB books when it has every letter of the
+    /// text, else ark-pixel-10, or unifont for text mostly in Chinese,
+    /// Japanese or Korean; any of them with unifont for characters it
+    /// lacks. GB books on Makebook's template need a font of yours]
     #[arg(long)]
     font: Option<PathBuf>,
     /// Instrument file for GBA books with songs on Makebook's template
@@ -232,8 +234,10 @@ enum FontCommand {
         range: Vec<String>,
     },
     /// Make a font from a BDF bitmap font, as many free pixel fonts are
-    /// published. Glyphs keep the font's baseline; glyphs over 16 pixels
-    /// wide and characters beyond U+FFFF are left out
+    /// published, or from text art (as `font show` prints glyphs, after
+    /// `name:` and `height:` lines; see crates/makebook/src/art.rs). BDF
+    /// glyphs keep the font's baseline; glyphs over 16 pixels wide and
+    /// characters beyond U+FFFF are left out
     Import {
         input: PathBuf,
         output: PathBuf,
@@ -435,8 +439,13 @@ fn main() -> Result<()> {
         Command::Font(FontCommand::Import { input, output, name, height, ascent }) => {
             let data = std::fs::read(&input).with_context(|| format!("reading {}", input.display()))?;
             let text = String::from_utf8_lossy(&data);
-            let imported = makebook::bdf::import(&text, &makebook::bdf::Options { name, height, ascent })
-                .with_context(|| format!("importing {}", input.display()))?;
+            let imported = if makebook::art::is_art(&text) {
+                anyhow::ensure!(height.is_none() && ascent.is_none(), "--height and --ascent are for BDF fonts; text art gives its own height");
+                makebook::art::import(&text, name)
+            } else {
+                makebook::bdf::import(&text, &makebook::bdf::Options { name, height, ascent })
+            }
+            .with_context(|| format!("importing {}", input.display()))?;
             for w in &imported.warnings {
                 eprintln!("warning: {w}");
             }
@@ -496,11 +505,9 @@ fn main() -> Result<()> {
                         !gb || makebook::gb::is_ours(&template),
                         "GB books on Makebook's reader need a font of yours: give one with --font"
                     );
-                    use makebook::builtin::{ARK_PIXEL_10, UNIFONT};
-                    use makebook::Writing::{Chinese, Japanese, Korean};
-                    let main = if matches!(writing, Chinese | Japanese | Korean) { UNIFONT } else { ARK_PIXEL_10 };
-                    if main != UNIFONT {
-                        fallback_fonts.push(UNIFONT.font());
+                    let main = makebook::builtin::default_font(&source, writing, gb);
+                    if main != makebook::builtin::UNIFONT {
+                        fallback_fonts.push(makebook::builtin::UNIFONT.font());
                     }
                     main.font()
                 }

@@ -26,10 +26,12 @@ Early work. What works today:
   uncompressed instead.
 - Free fonts built in ([crates/makebook/fonts](crates/makebook/fonts)):
   Ark Pixel 10px and 12px (proportional, Latin, Greek, Cyrillic, kana) and
-  GNU Unifont (almost every script), all under the SIL Open Font License.
-  With no `--font`, a GBA book uses Ark Pixel 10px, with Unifont for
-  characters it lacks, or Unifont throughout for text mostly in Chinese,
-  Japanese or Korean. `--font ark-pixel-12` gives larger text.
+  GNU Unifont (almost every script), all under the SIL Open Font License,
+  and Pocket 8, an 8-pixel font for Western European text drawn for this
+  project (MIT). With no `--font`, a GBA book uses Ark Pixel 10px, with
+  Unifont for characters it lacks, or Unifont throughout for text mostly
+  in Chinese, Japanese or Korean; a GB book uses Pocket 8 when it has
+  every letter of the text. `--font ark-pixel-12` gives larger text.
   `font import` makes a Makebook font from any BDF bitmap font.
 - A GBA reader of its own (early; see [docs/reader.md](docs/reader.md)):
   books are built on it unless `--template` gives Makebook's. It reads
@@ -49,7 +51,8 @@ Early work. What works today:
   links or songs. Books rebuild byte for byte the same as Makebook's, apart
   from leftover bytes at the end of each bank (see `docs/formats.md`).
 - A GB reader of its own (early; see [docs/reader-gb.md](docs/reader-gb.md)):
-  `--gb` builds a GB book on it, in the built-in fonts, with no Makebook
+  `--gb` builds a GB book on it, in the built-in fonts (16 lines a screen
+  in Pocket 8), with no Makebook
   files. It reads text, links, chapters and volumes, with four colour
   schemes, bookmarks and settings, splash screens, pictures (PNG, JPEG or
   BMP, dithered to black and white), the scroll bar in Makebook's
@@ -92,11 +95,9 @@ Planned:
 
 1. A graphical editor with a font editor, and import from bitmap, HTML, RTF
    and PDF.
-2. An 8-pixel font for Makebook-sized GB text on this project's GB
-   reader.
-3. Accept more picture files than Makebook does (GB pictures of any width or
-   height, other BMP types, converting colour to 1 bit), as an option beside
-   Makebook's checks.
+2. Accept more picture files than Makebook does in GB books on Makebook's
+   template too (this project's GB reader takes PNG, JPEG and any BMP), as
+   an option beside Makebook's checks.
 
 ## Usage
 
