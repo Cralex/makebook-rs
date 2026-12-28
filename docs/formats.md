@@ -142,7 +142,9 @@ length byte followed by that many bytes. In a line:
 
 - bytes 0x20–0x7E are the characters themselves;
 - `80 nn` is glyph *nn* of the book's own glyph table (characters outside
-  ASCII, such as the cp1252 apostrophe in `picTest`);
+  ASCII, such as the cp1252 apostrophe in `picTest`). Makebook's readers
+  take 256 of them; this project's readers also take `81 nn` to `8F nn`,
+  glyph 256 × (*p* & 0xF) + *nn* for `8p nn`, up to 4,096;
 - `01 xx` moves the pen to x = *xx* pixels. Makebook uses it for the
   paragraph indent (`01 0D`, 13 px) and to centre pictures (`01 48` for a
   96 px wide picture: (240 − 96) ÷ 2 = 72);

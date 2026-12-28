@@ -580,11 +580,12 @@ fn main() -> Result<()> {
                 let output = a.output.unwrap_or_else(|| a.input.with_extension("gb"));
                 std::fs::write(&output, &built.rom).with_context(|| format!("writing {}", output.display()))?;
                 println!(
-                    "{}: {} lines, {} bytes, {} of 256 glyphs beyond ASCII",
+                    "{}: {} lines, {} bytes, {} of {} glyphs beyond ASCII",
                     output.display(),
                     built.lines.len(),
                     built.rom.len(),
-                    built.glyphs.len()
+                    built.glyphs.len(),
+                    built.glyph_limit
                 );
                 return Ok(());
             }
@@ -627,11 +628,12 @@ fn main() -> Result<()> {
             let output = a.output.unwrap_or_else(|| a.input.with_extension("gba"));
             std::fs::write(&output, &built.rom).with_context(|| format!("writing {}", output.display()))?;
             println!(
-                    "{}: {} lines, {} bytes, {} of 256 glyphs beyond ASCII",
+                    "{}: {} lines, {} bytes, {} of {} glyphs beyond ASCII",
                     output.display(),
                     built.lines.len(),
                     built.rom.len(),
-                    built.glyphs.len()
+                    built.glyphs.len(),
+                    built.glyph_limit
                 );
         }
         Command::Song(SongCommand::Render { input, output, volume, seconds, fix_midi }) => {

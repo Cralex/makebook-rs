@@ -35,8 +35,11 @@ pub mod field {
 /// Where this project's reader keeps [`MARKER`], after the title and author
 /// areas the builder fills.
 pub const MARKER_AT: usize = TABLE + 0x300;
-/// Marks a ROM as this project's reader rather than Makebook's.
-pub const MARKER: &[u8; 20] = b"makebook-rs reader 1";
+/// Marks a ROM as this project's reader rather than Makebook's. The last
+/// digit is its version: 2 added glyph codes `81 nn` to `8F nn`.
+pub const MARKER: &[u8; 20] = b"makebook-rs reader 2";
+/// The marker without its version.
+pub const MARKER_NAME: &[u8] = b"makebook-rs reader ";
 /// Length of this project's reader template: the book data starts here.
 pub const TEMPLATE_END: usize = TABLE + 0x400;
 
@@ -147,7 +150,7 @@ impl<'a> Book<'a> {
     /// Whether the ROM is this project's reader (with the features
     /// Makebook's lacks, such as splash screens).
     pub fn is_ours(&self) -> bool {
-        self.rom.get(MARKER_AT..MARKER_AT + MARKER.len()) == Some(MARKER)
+        self.rom.get(MARKER_AT..MARKER_AT + MARKER_NAME.len()) == Some(MARKER_NAME)
     }
 
     pub fn line_count(&self) -> u32 {
@@ -160,7 +163,7 @@ impl<'a> Book<'a> {
     }
 
     /// Glyph `index` of the book's table: 0–0x5F are ASCII from the space,
-    /// 0x60 + n the glyph of code `80 n`.
+    /// 0x60 + 256 × p + n the glyph of code `8p n`.
     pub fn glyph(&self, index: usize) -> Glyph<'a> {
         let table = self.at(field::GLYPHS);
         match table.get(index * GLYPH_LEN..(index + 1) * GLYPH_LEN) {

@@ -71,8 +71,8 @@ without bookmarks) still load.
 changing the reader needs RGBDS.
 
 The ROM is 32 KB (two banks), so a book's text starts at bank 2; it is
-marked by `makebook-rs gb 3` at 0x160 (the digit is the reader's version:
-links came with 2, pictures of its own with 3). The builder writes fields
+marked by `makebook-rs gb 4` at 0x160 (the digit is the reader's version:
+links came with 2, pictures of its own with 3, 4,096 glyphs with 4). The builder writes fields
 of ours after it: the index line (`~i`) + 1, or 0, at 0x170 (u32 LE); the first
 splash screen's bank (u16 LE) at 0x174 and how many there are at 0x176;
 the link table's first bank and the number of links (u16 LE each) at
@@ -84,8 +84,24 @@ the book's font lacks them; a fallback glyph that would lose rows on the
 font's baseline (16-pixel CJK in a 10-pixel font) is kept whole, at the
 top, as the bar has room for it. Otherwise books use the format
 Makebook's GB reader reads (see "GB book ROMs" in
-[formats.md](formats.md)): the header fields at 0x150-0x15F, text banks
-of sectors of lines, and a glyph bank.
+[formats.md](formats.md)): the header fields at 0x150-0x15F, and text
+banks of sectors of lines; but the glyphs are kept as below.
+
+A book has up to 4,096 glyphs beyond ASCII, not Makebook's 256: in a line,
+`8p nn` (p from 0 to F) is glyph 256 × p + nn, so `80 nn` is as before.
+The glyphs are in pages of 256, a bank each, from the glyph bank (header
+0x155): page 0 holds ASCII (glyph *c* for character *c*), page p + 1 the
+glyphs of `8p nn`. In a page's bank, glyph *g* has its 16 rows (two bytes
+each) at 0x4000 + 32 × *g*, and one byte in each of five tables: how far
+it moves the pen (0 if combining) at 0x6000 + *g*; then, over the rows the
+reader draws (the line height, at most 16), how many rows from the first
+with pixels to the last (0 if none) at 0x6100 + *g*, the first at
+0x6200 + *g*, and its left and right bytes ORed down those rows at
+0x6300 + *g* and 0x6400 + *g*. The builder works these out, so the
+reader keeps nothing of them in RAM, and finds them with one bank switch
+(only when the page changes) and a byte load each. The pages' banks are
+in a row, none a multiple of 0x20. (Before version 4: Makebook's glyph
+banks, and 256 glyphs.)
 
 The screen is a bitmap: 360 tiles, each used once, numbered down each
 column so a column of pixels is a run of rows. A page is drawn into a copy
@@ -116,13 +132,13 @@ Glyphs are drawn a part at a time. A glyph's row is two bytes, and at a pen
 position of 8 × column + shift each byte goes into two columns: shifted
 right into its own, and the bits shifted out into the next. The shifts come
 from tables (16 pages, made by the assembler), and each part is drawn down
-the glyph's rows by unrolled code. At the start the reader notes each
-glyph's extent (its rows with pixels, and its bytes ORed down the rows), so
-blank rows and parts are skipped. A glyph's rows are drawn down to the line
+the glyph's rows by unrolled code. The glyph's extent (its rows with
+pixels, and its bytes ORed down the rows), stored with it, lets blank rows
+and parts be skipped. A glyph's rows are drawn down to the line
 height (at most 16), as the GBA reader does. Most glyphs take a shorter
 path: when all of a line is in one half of the screen, the line's place is
 worked out once, and a glyph whose pixels are in its left byte, and whose
-rows and the bytes they go to don't cross a 256-byte page, is ORed in by a
+column bytes don't cross a 256-byte page, is ORed in by a
 loop that steps 8-bit registers.
 
 A line is found by halving over the text banks (each starts with a sector

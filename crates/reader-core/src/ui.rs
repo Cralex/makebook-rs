@@ -106,7 +106,7 @@ impl Bookmark {
                 Item::Glyph(g) => {
                     let space = gap && b.len > 0 && push(b" ", &mut b);
                     gap = false;
-                    let fits = if g < 0x60 { push(&[g as u8 + 0x20], &mut b) } else { push(&[0x80, (g - 0x60) as u8], &mut b) };
+                    let fits = if g < 0x60 { push(&[g as u8 + 0x20], &mut b) } else { push(&[0x80 | ((g - 0x60) >> 8) as u8, (g - 0x60) as u8], &mut b) };
                     if !fits && space {
                         b.len -= 1;
                     }

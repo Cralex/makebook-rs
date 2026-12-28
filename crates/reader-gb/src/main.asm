@@ -78,7 +78,14 @@ DEF VRAM_LOW EQU $8CC0      ; signed tile -52
 DEF LOW_TILE_BIAS EQU 52
 DEF SCREEN_TILES EQU COLUMNS * 9 ; the tiles of a half
 DEF VRAM_SECOND EQU VRAM_TOP + 16 * SCREEN_TILES ; GBC: the second screen
-DEF GLYPHS EQU $160         ; glyph numbers: $00-$5F, $60 + $00-$FF
+; Glyph de is glyph e of page d: page 0 is ASCII (e = the character),
+; page p + 1 the glyphs of codes `8p nn`. A page is a bank, glyph bank + d:
+DEF GLYPH_ROWS EQU $40      ; $4000 + 32 × e: its 16 rows, two bytes each
+DEF GLYPH_ADVANCE EQU $60   ; $6000 + e: how far it moves the pen
+DEF GLYPH_EXTENT EQU $61    ; $6100 + e: rows from the first with pixels to
+                            ; the last (of those drawn; 0: none), $6200 + e
+                            ; the first, $6300 + e and $6400 + e its left and
+                            ; right bytes ORed down the rows
 
 ; ---- The book (header fields the builder writes)
 
@@ -157,7 +164,7 @@ SECTION "entry", ROM0[$0100]
     ds $0150 - @, 0         ; the cartridge header (rgbfix, the builder)
     ds 16, 0                ; the book's fields (the builder)
 Marker:                     ; at $0160: tells the builder this is ours
-    db "makebook-rs gb 3"
+    db "makebook-rs gb 4"
     ds 16, 0                ; fields of ours (the builder): H_INDEX
     ds $80, 0               ; H_LABELS: each a length and its bytes
 
@@ -307,7 +314,7 @@ Start:
 
     call InitMap
     call LoadHeader
-    call ScanGlyphs
+    call LineRows
     call ScanMarks
     ld a, $FF
     ld [wClip], a
@@ -826,18 +833,29 @@ LoadHeader:
 
 ; SwitchBank: de = ROM bank for $4000-$7FFF.
 SwitchBank:
+    ld a, $FF               ; no glyph page
+    ldh [hGlyphPage], a
     ld a, e
     ld [ROM_BANK_LO], a
     ld a, d
     ld [ROM_BANK_HI], a
     ret
 
+; SelectGlyphs: glyph page 0 (ASCII). d = 0.
 SelectGlyphs:
+    ld d, 0
+    ; fall through
+; SelectPage: glyph page d. Keeps bc, de, hl.
+SelectPage:
+    ld a, d
+    ldh [hGlyphPage], a
     ld a, [wGlyphBank]
-    ld e, a
+    add d
+    ld [ROM_BANK_LO], a
     ld a, [wGlyphBank + 1]
-    ld d, a
-    jr SwitchBank
+    adc 0
+    ld [ROM_BANK_HI], a
+    ret
 
 ; RecFirst, RecNext: the book's sector records in turn. Return with the
 ; record's bank selected, hl at it and carry clear, or carry set at the end.
@@ -2058,8 +2076,8 @@ WriteDigits:
     ret
 
 ; DrawLine: the line in wLine at (0, wPenY), the glyph bank selected.
-; `01 x` sets the pen, `80 n` is glyph $60 + n, $20-$7F glyph c - $20;
-; other bytes are skipped.
+; `01 x` sets the pen, `8p n` is glyph n of page p + 1, $20-$7F glyph c
+; of page 0; other bytes are skipped.
 DrawLine:
     xor a
     ld [wPenX], a
@@ -2079,10 +2097,11 @@ DrawLine:
     jr z, .picture
     cp $04
     jr z, .link
-    cp $80
-    jr z, .extra
+    cp $90
     jr nc, .loop
-    sub $20
+    cp $80
+    jr nc, .extra
+    cp $20
     jr c, .loop
     ld e, a
     ld d, 0
@@ -2102,16 +2121,15 @@ DrawLine:
     ld [wPenX], a
     jr .loop
 .extra:
+    and $0F
+    inc a
+    ld d, a
     ld a, b
     and a
     ret z
     ld a, [hl+]
     dec b
-    add $60
     ld e, a
-    ld a, 0
-    adc 0
-    ld d, a
     jr .draw
 .picture:                   ; `03 nnnn s`: line s of picture n
     ld a, b
@@ -2349,10 +2367,11 @@ MeasureLine:
     jr z, .picture
     cp $04
     jr z, .link
-    cp $80
-    jr z, .extra
+    cp $90
     jr nc, .loop
-    sub $20
+    cp $80
+    jr nc, .extra
+    cp $20
     jr c, .loop
     ld e, a
     ld d, 0
@@ -2377,16 +2396,15 @@ MeasureLine:
     ld c, a
     jr .loop
 .extra:
+    and $0F
+    inc a
+    ld d, a
     ld a, b
     and a
     jr z, .done
     ld a, [hl+]
     dec b
-    add $60
     ld e, a
-    ld a, 0
-    adc 0
-    ld d, a
     jr .add
 .picture:                   ; skip `03 nnnn s`
     ld a, b
@@ -2425,7 +2443,6 @@ DrawText:
     ld a, [hl+]
     and a
     ret z
-    sub $20
     ld e, a
     ld d, 0
     push hl
@@ -2440,7 +2457,6 @@ TextWidth:
     ld a, [hl+]
     and a
     jr z, .done
-    sub $20
     ld e, a
     ld d, 0
     push hl
@@ -2455,30 +2471,15 @@ TextWidth:
     ld a, c
     ret
 
-; GlyphAddress: hl = the record of glyph de in the glyph bank.
-GlyphAddress:
-    ld h, d
-    ld l, e
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, de
-    ld de, $4000
-    add hl, de
-    ret
-
-; GlyphWidth: a = how far glyph de moves the pen (0 for a combining one).
+; GlyphWidth: a = how far glyph de moves the pen (0 for a combining one),
+; its page selected. Keeps bc, de.
 GlyphWidth:
-    call GlyphAddress
+    ldh a, [hGlyphPage]
+    cp d
+    call nz, SelectPage
+    ld h, GLYPH_ADVANCE
+    ld l, e
     ld a, [hl]
-    bit 7, a
-    jr nz, .combining
-    and $1F
-    ret
-.combining:
-    xor a
     ret
 
 ; ClearBuffer: clear wBuffer.
@@ -2494,11 +2495,10 @@ ENDR
     jr nz, .loop
     ret
 
-; ScanGlyphs: for DrawGlyph, how far each glyph moves the pen
-; (wGlyphAdvance) and its extent (wGlyphInfo, 4 bytes a glyph): how many
-; rows have pixels, the first of them, and its left and right bytes ORed
-; down the rows.
-ScanGlyphs:
+; LineRows: for DrawGlyph, the rows drawn of each glyph (wGlyphRows: the
+; line height, at most 16; the builder works out glyphs' extents for as
+; many), and links' underline.
+LineRows:
     ld a, [wLineHeight]     ; links' underline: below the font's rows, if
     dec a                   ; there is room
     ld b, a
@@ -2514,100 +2514,6 @@ ScanGlyphs:
     ld a, 16
 .rows:
     ld [wGlyphRows], a
-    call SelectGlyphs
-    ld de, 0
-.glyph:
-    push de
-    call GlyphAddress
-    inc hl
-    pop de
-    push de
-    ld bc, 0                ; c, b: the bytes ORed
-    ld a, $FF
-    ld [wScanTop], a
-    xor a
-    ld [wScanRow], a
-    ld [wScanLast], a
-    ld a, [wGlyphRows]
-    and a
-    jr z, .store
-.row:
-    ld a, [hl+]
-    ld d, a
-    or c
-    ld c, a
-    ld a, [hl+]
-    ld e, a
-    or b
-    ld b, a
-    ld a, d
-    or e
-    jr z, .blank
-    ld a, [wScanRow]
-    ld [wScanLast], a
-    ld a, [wScanTop]
-    inc a
-    jr nz, .blank
-    ld a, [wScanRow]
-    ld [wScanTop], a
-.blank:
-    ld a, [wGlyphRows]
-    ld d, a
-    ld a, [wScanRow]
-    inc a
-    ld [wScanRow], a
-    cp d
-    jr nz, .row
-.store:
-    pop de
-    ; rows (0 if none), the first row, the bytes ORed
-    ld a, [wScanTop]
-    ld l, a
-    ld h, 0
-    inc a
-    jr z, .empty
-    ld a, [wScanLast]
-    sub l
-    inc a
-    ld h, a
-.empty:
-    push hl
-    ld h, d
-    ld l, e
-    add hl, hl
-    add hl, hl
-    push de
-    ld de, wGlyphInfo
-    add hl, de
-    pop de
-    pop af                  ; a: rows, f: (the first row)
-    ld [hl+], a
-    ld a, [wScanTop]
-    ld [hl+], a
-    ld a, c
-    ld [hl+], a
-    ld a, b
-    ld [hl], a
-    ; how far it moves the pen (0 for a combining glyph)
-    push de
-    call GlyphAddress
-    ld a, [hl]
-    pop de
-    bit 7, a
-    jr z, .moves
-    xor a
-.moves:
-    and $1F
-    ld hl, wGlyphAdvance
-    add hl, de
-    ld [hl], a
-    inc de
-    ld a, d
-    cp HIGH(GLYPHS)
-    jp nz, .glyph
-    ld a, e
-    cp LOW(GLYPHS)
-    jp nz, .glyph
     ld a, $FF               ; DrawGlyph's line: none yet
     ldh [hLineY], a
     ldh [hLineOff], a
@@ -2702,8 +2608,11 @@ ENDM
 ; and each of those four parts is drawn down the glyph's rows in one go, or
 ; skipped when it has no pixels (from the glyph's extent, see ScanGlyphs).
 DrawGlyph:
-    ld hl, wGlyphAdvance
-    add hl, de
+    ldh a, [hGlyphPage]
+    cp d
+    call nz, SelectPage
+    ld h, GLYPH_ADVANCE
+    ld l, e
     ld a, [hl]
     ldh [hAdvance], a
     ld a, [wPenOffset]
@@ -2736,27 +2645,22 @@ DrawGlyph:
     ; byte, and its rows and the column bytes they go to not crossing a
     ; page. Then it is drawn into its column and the next by OrRowsFast.
     ld c, a                 ; c: the line's place in a column
-    ld h, d
+    ld h, GLYPH_EXTENT
     ld l, e
-    add hl, hl
-    add hl, hl
-    ld a, l
-    add LOW(wGlyphInfo)
-    ld l, a
-    ld a, h
-    adc HIGH(wGlyphInfo)
-    ld h, a
-    ld a, [hl+]
+    ld a, [hl]
     and a
     jp z, .done             ; no pixels
     ldh [hRows], a
-    ld a, [hl+]
+    inc h
+    ld a, [hl]
     add a
     ldh [hFirst2], a        ; 2 × the first row
     add c
     ld c, a                 ; the first row's place in a column
-    ld a, [hl+]
+    inc h
+    ld a, [hl]
     ldh [hOr0], a
+    inc h
     ld a, [hl]
     and a
     jp nz, .general         ; pixels in the right byte
@@ -2789,25 +2693,22 @@ DrawGlyph:
     ldh [hDst], a
     ld a, h
     ldh [hDst + 1], a
-    ; The first row's bytes: the record ($4000 + 33 × glyph) + 1 + 2 × row.
-    ld h, d
-    ld l, e
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, de
-    ldh a, [hFirst2]
-    inc a
-    add l
+    ; The first row's bytes: $4000 + 32 × glyph + 2 × row (not crossing
+    ; a page).
+    ld a, e
+    rrca
+    rrca
+    rrca
     ld l, a
-    ld a, h
-    adc $40
+    and $1F
+    add GLYPH_ROWS
     ld h, a
     ld a, l
-    add c
-    jp c, .general
+    and $E0
+    ld l, a
+    ldh a, [hFirst2]
+    add l
+    ld l, a
     ; The run's entry into OrRowsFast, 8 bytes a row.
     ldh a, [hRows]
     ld c, a
@@ -2890,40 +2791,36 @@ DrawGlyph:
     ldh [hCol], a
 
     ; Its extent: rows, the first row, the two bytes ORed down the rows.
-    ld h, d
+    ld h, GLYPH_EXTENT
     ld l, e
-    add hl, hl
-    add hl, hl
-    ld bc, wGlyphInfo
-    add hl, bc
-    ld a, [hl+]
+    ld a, [hl]
     and a
     jp z, .done
     ldh [hRows], a
-    ld a, [hl+]
-    ld c, a                 ; the first row
-    ld a, [hl+]
+    inc h
+    ld c, [hl]              ; the first row
+    inc h
+    ld a, [hl]
     ldh [hOr0], a
+    inc h
     ld a, [hl]
     ldh [hOr1], a
 
-    ; The first row's bytes: the record ($4000 + 33 × glyph) + 1 + 2 × row.
-    ld h, d
-    ld l, e
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, hl
-    add hl, de
-    ld de, $4001
-    add hl, de
-    ld a, c
-    add a
-    add l
+    ; The first row's bytes: $4000 + 32 × glyph + 2 × row.
+    ld a, e
+    rrca
+    rrca
+    rrca
+    ld l, a
+    and $1F
+    add GLYPH_ROWS
+    ld h, a
+    ld a, l
+    and $E0
+    add c
+    add c
     ldh [hSrc], a
-    ld a, 0
-    adc h
+    ld a, h
     ldh [hSrc + 1], a
 
     ; The first row's line, and the rows that fit on the screen.
@@ -4616,6 +4513,7 @@ Snippet:
     jr z, .picture
     cp $01
     jr z, .two
+    and $F0
     cp $80
     jr z, .two
     ld a, c
@@ -5299,8 +5197,6 @@ ENDR
 SECTION "buffer", WRAM0[$C000]
 wBuffer: ds BUFFER_LEN
 wLine: ds 256
-wGlyphInfo: ds 4 * GLYPHS
-wGlyphAdvance: ds GLYPHS
 
 SECTION "previous buffer", WRAM0, ALIGN[4] ; (DMA)
 wPrevBuffer: ds BUFFER_LEN
@@ -5349,9 +5245,6 @@ wIterLeft: ds 1
 wPenX: ds 1
 wPenY: ds 1
 wPenOffset: ds 1
-wScanTop: ds 1
-wScanRow: ds 1
-wScanLast: ds 1
 wSelStart: ds 1
 wSelEnd: ds 1
 wInvX0: ds 1
@@ -5430,6 +5323,7 @@ hPreparing: ds 1            ; Render is drawing ahead
 hStopFor: ds 1              ; ... and stops for these keys
 hStopped: ds 1              ; ... and has
 hReady: ds 1                ; GBC: what Prepare has drawn (READY...)
+hGlyphPage: ds 1            ; the glyph page selected, or $FF
 hPage: ds 1                 ; DrawGlyph's
 hTable: ds 1
 hAdvance: ds 1

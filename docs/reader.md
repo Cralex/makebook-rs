@@ -95,7 +95,8 @@ The reader ROM keeps Makebook's layout, so the builder treats both
 templates alike: code and constant data below 0x10000, then the field table
 at 0x10000 (title at 0x10100 and author at 0x10200, as in Makebook's
 template), and the book data from 0x10400. It is marked by
-`makebook-rs reader 1` at 0x10300. The fields the builder doesn't write
+`makebook-rs reader 2` at 0x10300 (the digit is its version: 2 added
+glyphs past 256). The fields the builder doesn't write
 come from the reader's table: +0x08 line height (12), +0x2C and +0x30
 the title and author pointers, +0x40 lines per lookup entry (16).
 

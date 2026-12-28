@@ -6,6 +6,7 @@
 //! ROMs").
 
 use crate::gba::build::{lay_out, Marker, Screen};
+use crate::font::GLYPH_LEN;
 use crate::{Error, Font};
 
 /// Size of a ROM bank.
@@ -428,6 +429,8 @@ pub struct Built {
     pub warnings: Vec<String>,
     /// The characters numbered `80 00`, `80 01`, … in the book.
     pub glyphs: Vec<char>,
+    /// How many glyphs beyond ASCII the reader takes.
+    pub glyph_limit: usize,
 }
 
 enum Token<'l> {
@@ -569,6 +572,43 @@ fn encode_row(glyphs: &mut crate::gba::build::Glyphs, s: &str) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// The rows of a glyph this project's GB reader draws: the line height
+/// (header 0x152, or the font's height if 0), at most 16, as it works it
+/// out.
+fn glyph_rows(font: &Font) -> usize {
+    let height = usize::from(font.height.min(16));
+    let line = match usize::from(font.height.wrapping_add(font.reserved[0])) {
+        0 => height,
+        l => l.min(64),
+    };
+    line.min(16)
+}
+
+/// A bank of glyphs for this project's GB reader (version 4), glyph
+/// `first + i` being `records[i]` (33-byte font records): at 0x4000 + 32 ×
+/// glyph its 16 rows, two bytes each; at 0x6000 + glyph how far it moves the
+/// pen (0 for a combining glyph); then, for the first `rows` rows, at 0x6100
+/// how many rows from the first with pixels to the last (0 if none), at
+/// 0x6200 the first, and at 0x6300 and 0x6400 its left and right bytes ORed
+/// down them.
+fn glyph_page(records: &[[u8; GLYPH_LEN]], first: usize, rows: usize) -> Vec<u8> {
+    let mut bank = vec![0u8; BANK];
+    for (i, r) in records.iter().enumerate() {
+        let g = first + i;
+        bank[g * 32..g * 32 + 32].copy_from_slice(&r[1..]);
+        bank[0x2000 + g] = if r[0] & 0x80 != 0 { 0 } else { r[0] & 0x1F };
+        let row = |y: usize| [r[1 + 2 * y], r[2 + 2 * y]];
+        let inked: Vec<usize> = (0..rows).filter(|&y| row(y) != [0, 0]).collect();
+        if let (Some(&top), Some(&last)) = (inked.first(), inked.last()) {
+            bank[0x2100 + g] = (last - top + 1) as u8;
+            bank[0x2200 + g] = top as u8;
+        }
+        bank[0x2300 + g] = (0..rows).fold(0, |a, y| a | row(y)[0]);
+        bank[0x2400 + g] = (0..rows).fold(0, |a, y| a | row(y)[1]);
+    }
+    bank
+}
+
 /// Build a GB book ROM from source text.
 pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Result<Built, Error> {
     if template.len() != TEMPLATE_LEN && !(is_ours(template) && template.len() % BANK == 0) {
@@ -636,37 +676,57 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
         rom.extend(buf);
     }
 
-    // Glyphs: ASCII 0x20–0x7F, then the other characters, 0x3FF0 bytes a
-    // bank, skipping banks that are multiples of 0x20.
-    let mut glyph_bytes: Vec<u8> = Vec::new();
+    // Glyphs: ASCII 0x20–0x7F, then the other characters.
+    let mut records: Vec<[u8; GLYPH_LEN]> = Vec::new();
     for c in (0x20u8..=0x7F).map(char::from) {
-        glyph_bytes.extend(font.glyph(c).copied().unwrap_or_default().record());
+        records.push(font.glyph(c).copied().unwrap_or_default().record());
     }
     let fonts = crate::style::Fonts::new(font, &opts.typesetting);
     for (n, &c) in layout.glyphs.extra.iter().enumerate() {
-        match (layout.glyphs.tiles.get(&(n as u8)), layout.glyphs.drawn.get(&(n as u8))) {
+        records.push(match (layout.glyphs.tiles.get(&(n as u16)), layout.glyphs.drawn.get(&(n as u16))) {
             (Some(bits), _) => {
-                glyph_bytes.push(16);
-                glyph_bytes.extend(bits);
+                let mut r = [0; GLYPH_LEN];
+                r[0] = 16;
+                r[1..].copy_from_slice(bits);
+                r
             }
-            (None, Some(g)) => glyph_bytes.extend(g.record()),
-            (None, None) => glyph_bytes.extend(fonts.glyph(c).record()),
-        }
+            (None, Some(g)) => g.record(),
+            (None, None) => fonts.glyph(c).record(),
+        });
     }
-    let font_banks = glyph_bytes.len() / FONT_BANK_BYTES + 1;
-    let mut font_bank = 0;
-    for i in 0..font_banks {
-        if (rom.len() / BANK) % 0x20 == 0 {
+    let font_bank = if our_version(template) >= 4 {
+        // A bank a page (see glyph_page), in banks one after another,
+        // none a multiple of 0x20.
+        let pages = (records.len() - 0x60).div_ceil(0x100) + 1;
+        while (rom.len() / BANK..rom.len() / BANK + pages).any(|b| b % 0x20 == 0) {
             rom.extend(vec![0u8; BANK]);
         }
-        if i == 0 {
-            font_bank = rom.len() / BANK;
+        let first = rom.len() / BANK;
+        let rows = glyph_rows(font);
+        rom.extend(glyph_page(&records[..0x60], 0x20, rows));
+        for page in records[0x60..].chunks(0x100) {
+            rom.extend(glyph_page(page, 0, rows));
         }
-        let mut buf = vec![0u8; BANK];
-        let part = &glyph_bytes[(i * FONT_BANK_BYTES).min(glyph_bytes.len())..((i + 1) * FONT_BANK_BYTES).min(glyph_bytes.len())];
-        buf[..part.len()].copy_from_slice(part);
-        rom.extend(buf);
-    }
+        first
+    } else {
+        // 0x3FF0 bytes a bank, skipping banks that are multiples of 0x20.
+        let glyph_bytes = records.concat();
+        let font_banks = glyph_bytes.len() / FONT_BANK_BYTES + 1;
+        let mut font_bank = 0;
+        for i in 0..font_banks {
+            if (rom.len() / BANK) % 0x20 == 0 {
+                rom.extend(vec![0u8; BANK]);
+            }
+            if i == 0 {
+                font_bank = rom.len() / BANK;
+            }
+            let mut buf = vec![0u8; BANK];
+            let part = &glyph_bytes[(i * FONT_BANK_BYTES).min(glyph_bytes.len())..((i + 1) * FONT_BANK_BYTES).min(glyph_bytes.len())];
+            buf[..part.len()].copy_from_slice(part);
+            rom.extend(buf);
+        }
+        font_bank
+    };
     // Splash screens, two to a bank, skipping banks that are multiples of
     // 0x20 as the glyphs do.
     let mut splash_bank = 0;
@@ -785,5 +845,5 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     let total = rom.iter().fold(0u16, |a, &b| a.wrapping_add(u16::from(b)));
     rom[0x14E..0x150].copy_from_slice(&total.to_be_bytes());
 
-    Ok(Built { rom, lines: layout.lines, warnings: layout.warnings, glyphs: layout.glyphs.extra })
+    Ok(Built { rom, lines: layout.lines, warnings: layout.warnings, glyph_limit: layout.glyphs.limit, glyphs: layout.glyphs.extra })
 }

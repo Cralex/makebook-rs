@@ -102,7 +102,7 @@ impl Iterator for Items<'_> {
                     ),
                     None => (None, 1),
                 },
-                0x80 => (l.get(1).map(|&n| Item::Glyph(0x60 + usize::from(n))), 2),
+                p @ 0x80..=0x8F => (l.get(1).map(|&n| Item::Glyph(0x60 + usize::from(p & 0x0F) * 256 + usize::from(n))), 2),
                 b @ 0x20..=0x7F => (Some(Item::Glyph(usize::from(b) - 0x20)), 1),
                 _ => (None, 1),
             };

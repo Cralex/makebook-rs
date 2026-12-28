@@ -62,6 +62,9 @@ Early work. What works today:
   lines reversed and right-aligned, Arabic letters shaped.
 - CJK text (Japanese, Chinese and Korean), laid out as Makebook does: lines
   broken at any character, with its line-break rules for punctuation.
+  Books on this project's readers can use 4,096 different characters
+  beyond ASCII; Makebook's take 256, too few for most Chinese or Japanese
+  books.
 - No encodings to manage. Makebook asks for a code page when it opens a
   text, and that code page also decides the layout: Hebrew is right to left
   only when read as 1255. Here, the encoding and the layout are separate,
@@ -88,8 +91,8 @@ Early work. What works today:
   from an italic or bold font (`--italic-font`, `--bold-font`), or else the
   regular glyph slanted or thickened. A character that looks the same
   styled (such as an italic comma) stays as it is, so it doesn't use one
-  of a book's 256 glyphs beyond ASCII. The build reports how many of them
-  a book uses: a full set of letters and digits in one style takes 62.
+  of a book's glyphs beyond ASCII (256 on Makebook's readers, 4,096 on
+  this project's). The build reports how many of them a book uses: a full set of letters and digits in one style takes 62.
 
 Planned:
 

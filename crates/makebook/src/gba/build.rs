@@ -116,8 +116,19 @@ pub struct Splash {
 
 /// Whether a template is this project's reader rather than Makebook's.
 pub fn is_our_reader(template: &[u8]) -> bool {
-    use makebook_reader_core::book::{MARKER, MARKER_AT, TEMPLATE_END};
-    template.len() == TEMPLATE_END && template[MARKER_AT..MARKER_AT + MARKER.len()] == *MARKER
+    our_reader_version(template) > 0
+}
+
+/// This project's reader's version (the marker's last digit), or 0 for
+/// another template.
+fn our_reader_version(template: &[u8]) -> u8 {
+    use makebook_reader_core::book::{MARKER_AT, MARKER_NAME, TEMPLATE_END};
+    let at = MARKER_AT + MARKER_NAME.len();
+    if template.len() == TEMPLATE_END && template[MARKER_AT..at] == *MARKER_NAME {
+        template[at].wrapping_sub(b'0').max(1)
+    } else {
+        0
+    }
 }
 
 impl Default for Options {
@@ -425,16 +436,34 @@ fn jpeg_size(d: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Assigns `80 nn` glyph numbers in order of first appearance.
-#[derive(Default)]
+/// Assigns glyph numbers in order of first appearance: `80 nn` for the
+/// first 256, as Makebook's readers take them; this project's readers also
+/// take `8p nn`, glyph 256 × p + nn, up to [`GLYPHS_OURS`].
 pub(crate) struct Glyphs {
     /// The characters by number; a picture tile shows as U+FFFC.
     pub extra: Vec<char>,
-    index: HashMap<char, u8>,
+    index: HashMap<char, u16>,
     /// GB picture tiles by glyph number: 16 pixels wide, two bytes a row.
-    pub tiles: HashMap<u8, [u8; 32]>,
+    pub tiles: HashMap<u16, [u8; 32]>,
     /// Glyphs drawn here, not taken from a font (the GB scroll bar's icons).
-    pub drawn: HashMap<u8, crate::font::Glyph>,
+    pub drawn: HashMap<u16, crate::font::Glyph>,
+    /// How many the reader takes: 256, or [`GLYPHS_OURS`].
+    pub limit: usize,
+}
+
+impl Default for Glyphs {
+    fn default() -> Self {
+        Glyphs { extra: Vec::new(), index: HashMap::new(), tiles: HashMap::new(), drawn: HashMap::new(), limit: 256 }
+    }
+}
+
+/// Glyphs beyond ASCII that this project's readers take (codes `80 nn` to
+/// `8F nn`).
+pub const GLYPHS_OURS: usize = 4096;
+
+/// The code for glyph `n` beyond ASCII.
+fn glyph_code(n: u16) -> [u8; 2] {
+    [0x80 | (n >> 8) as u8, n as u8]
 }
 
 impl Glyphs {
@@ -443,7 +472,7 @@ impl Glyphs {
         let n = self.next()?;
         self.extra.push(TILE);
         self.tiles.insert(n, bits);
-        out.extend([0x80, n]);
+        out.extend(glyph_code(n));
         Ok(())
     }
 
@@ -452,13 +481,16 @@ impl Glyphs {
         let n = self.next()?;
         self.extra.push(TILE);
         self.drawn.insert(n, g);
-        out.extend([0x80, n]);
+        out.extend(glyph_code(n));
         Ok(())
     }
 
-    fn next(&self) -> Result<u8, Error> {
-        u8::try_from(self.extra.len())
-            .map_err(|_| Error::Unsupported("more than 256 glyphs beyond ASCII (counting GB picture tiles)".into()))
+    fn next(&self) -> Result<u16, Error> {
+        if self.extra.len() < self.limit {
+            return Ok(self.extra.len() as u16);
+        }
+        let ours = if self.limit < GLYPHS_OURS { "; this project's readers take 4,096" } else { "" };
+        Err(Error::Unsupported(format!("more than {} glyphs beyond ASCII (counting GB picture tiles){ours}", self.limit)))
     }
 
     pub fn encode(&mut self, c: char, out: &mut Vec<u8>) -> Result<(), Error> {
@@ -475,7 +507,7 @@ impl Glyphs {
                 n
             }
         };
-        out.extend([0x80, n]);
+        out.extend(glyph_code(n));
         Ok(())
     }
 }
@@ -1309,11 +1341,13 @@ pub struct Built {
     pub warnings: Vec<String>,
     /// The characters numbered `80 00`, `80 01`, … in the book.
     pub glyphs: Vec<char>,
+    /// How many glyphs beyond ASCII the reader takes.
+    pub glyph_limit: usize,
 }
 
-/// Lay source text out into engine lines. `gb`: for a GB reader, which has
-/// no songs, nor links unless `gb_reader` (this project's reader's version,
-/// or 0) is 2 or more; their markup is dropped.
+/// Lay source text out into engine lines. `reader`: this project's reader's
+/// version, or 0 for Makebook's. `gb`: for a GB reader, which has no songs,
+/// nor links unless `reader` is 2 or more; their markup is dropped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out<'a>(
     font: &'a Font,
@@ -1323,11 +1357,16 @@ pub(crate) fn lay_out<'a>(
     base_dir: &std::path::Path,
     screen: Screen,
     gb: bool,
-    gb_reader: u8,
+    reader: u8,
     writing: Writing,
     typesetting: &'a Typesetting,
     midi: midi::Conversion,
 ) -> Result<Layout<'a>, Error> {
+    let gb_reader = if gb { reader } else { 0 };
+    let mut glyphs = Glyphs::default();
+    if (gb && reader >= 4) || (!gb && reader >= 2) {
+        glyphs.limit = GLYPHS_OURS;
+    }
     let mut layout = Layout {
         screen,
         writing,
@@ -1337,7 +1376,7 @@ pub(crate) fn lay_out<'a>(
         font,
         typesetting,
         indent,
-        glyphs: Glyphs::default(),
+        glyphs,
         lines: Vec::new(),
         open_link: None,
         link_ids: HashMap::new(),
@@ -1419,7 +1458,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
             )));
         }
     }
-    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, 0, opts.writing, &opts.typesetting, opts.midi)?;
+    let mut layout = lay_out(font, source, opts.newlines_per_paragraph, opts.indent, &opts.base_dir, GBA_SCREEN, false, our_reader_version(template), opts.writing, &opts.typesetting, opts.midi)?;
     if ours {
         // This project's reader doesn't decode JPEG: store the pixels.
         for (_, p) in &mut layout.pictures {
@@ -1664,7 +1703,7 @@ pub fn build(template: &[u8], font: &Font, source: &str, opts: &Options) -> Resu
     if opts.pad_to_power_of_two {
         rom.resize(rom.len().next_power_of_two(), 0);
     }
-    Ok(Built { rom, lines, warnings, glyphs: layout.glyphs.extra })
+    Ok(Built { rom, lines, warnings, glyph_limit: layout.glyphs.limit, glyphs: layout.glyphs.extra })
 }
 
 #[cfg(test)]
